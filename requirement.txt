@@ -1,0 +1,14 @@
+playwright>=1.44
+openpyxl>=3.1
+Pillow>=10.0
+imagehash>=4.3
+PyYAML>=6.0
+https
+
+#apt install python3.14-venvapt install 
+#python3.14-venvapt install python3.14-venv
+#sudo apt install python3.14-venv
+#sudo apt update
+#sudo apt install python3-venvsudo apt update
+#sudo apt install python3-venv
+#python3 -m venv venv
