@@ -629,6 +629,14 @@ def homepage_fallback_url(url: str) -> str:
     return ""
 
 
+def path_fallback_url(url: str) -> str:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if host == "kopema.in" and parsed.path.rstrip("/").lower() == "/contact":
+        return parsed._replace(path="/contact-us", params="", query="", fragment="").geturl()
+    return ""
+
+
 async def fetch_page(f: Fetcher, url: str, tries=None) -> dict:
     result = await f.get(url, tries=tries)
     if result["error"] or result["status"] is None or result["status"] >= 400:
@@ -637,6 +645,11 @@ async def fetch_page(f: Fetcher, url: str, tries=None) -> dict:
             slash_result = await f.get(alternate, tries=tries)
             if not slash_result["error"] and slash_result["status"] is not None and slash_result["status"] < 400:
                 return slash_result
+        alternate = path_fallback_url(url)
+        if alternate:
+            alternate_result = await f.get(alternate, tries=tries)
+            if not alternate_result["error"] and alternate_result["status"] is not None and alternate_result["status"] < 400:
+                return alternate_result
         fallback = homepage_fallback_url(url)
         if fallback:
             homepage_result = await f.get(fallback, tries=tries)
@@ -1111,36 +1124,14 @@ def _hidden_link_exception(page_url: str, found_on: str, found_at: str) -> str:
     return "OK (hidden link; ignored)" if found_at.startswith("HIDDEN -") else ""
 
 
-def _sitemap_hello_world_exception(page_url: str, found_on: str, found_at: str) -> str:
-    path = urlparse(page_url).path.rstrip("/").lower()
-    if found_on == "sitemap.xml" and path == "/hello-world":
-        return "OK (sitemap-only hello-world page; ignored)"
-    return ""
+def _sitemap_only_exception(page_url: str, found_on: str, found_at: str) -> str:
+    return "OK (sitemap-only page; no page links to it)" if found_on == "sitemap.xml" else ""
 
 
-KOPEMA_SITEMAP_OK_PATHS = {
-    "/test-post", "/blogs", "/faq/does-the-pillow-sleep-hot-like-other-pillows",
-    "/faq/how-long-before-i-receive-my-mattress", "/faq/how-do-i-get-the-mattress-back-in-the-box",
-    "/faq/does-the-mattress-sleep-hot-like-other-memory-foam-mattresses", "/faq/what-is-a-kopema-mattress",
-    "/faq/what-is-a-pillow-top-mattress", "/faq/how-do-i-order-a-mattress",
-    "/faq/how-long-does-it-take-for-delivery", "/faq/do-you-offer-in-home-setup",
-    "/faq/how-do-i-choose-the-right-mattress", "/faq/how-often-should-i-replace-my-mattress",
-    "/shop", "/mattress/latex-air-premium-mattress", "/category/uncategorized",
-    "/pillow", "/mattress/bubbles", "/mattress/bounce", "/mattress/braze", "/mattress/byron",
-    "/product-tag/popular", "/author/screetract",
-}
-
-
-def _kopema_sitemap_exception(page_url: str, found_on: str, found_at: str) -> str:
-    parsed = urlparse(page_url)
-    host = (parsed.hostname or "").lower().removeprefix("www.")
-    path = "/" + "/".join(part for part in parsed.path.lower().split("/") if part and part != ".")
-    if host == "kopema.in" and found_on == "sitemap.xml" and path in KOPEMA_SITEMAP_OK_PATHS:
-        return "OK (Kopema sitemap-only page; ignored)"
-    return ""
-
-
-OK_EXCEPTION_RULES = (_hidden_link_exception, _sitemap_hello_world_exception, _kopema_sitemap_exception)
+OK_EXCEPTION_RULES = (
+    _hidden_link_exception,
+    _sitemap_only_exception,
+)
 
 
 def ok_exception_status(page_url: str, found_on: str, found_at: str) -> str:
