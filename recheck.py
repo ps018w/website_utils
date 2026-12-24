@@ -159,10 +159,26 @@ async def start_browser(engine: str, show: bool, proxy: str | None):
 async def open_once(ctx, url: str, timeout_s: int) -> dict:
     out = {"status": None, "error": None, "title": "", "final": url}
     page = await ctx.new_page()
+    responses: list[tuple[str, int]] = []
+
+    def record_response(response):
+        responses.append((response.url, response.status))
+
+    page.on("response", record_response)
     try:
         resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_s * 1000)
         out["status"] = resp.status if resp else None
         out["final"] = urldefrag(page.url)[0]
+        await asyncio.sleep(0.5)
+
+        if urlparse(url).hostname == "forms.gle":
+            google_responses = [
+                status for response_url, status in responses
+                if urlparse(response_url).hostname == "docs.google.com"
+                and "/forms/" in urlparse(response_url).path
+            ]
+            if google_responses:
+                out["status"] = google_responses[-1]
         if out["status"] and out["status"] < 400:
             try:
                 await page.wait_for_load_state("load", timeout=5000)
@@ -286,6 +302,25 @@ def verdict(res: dict, url: str) -> tuple[str, str]:
     st, err = res["status"], res["error"]
     host = (urlparse(url).hostname or "").lower()
     social = any(host == h or host.endswith("." + h) for h in SOCIAL_HOSTS)
+    final = res["final"]
+    final_host = (urlparse(final).hostname or "").lower()
+    requested = urlparse(url)
+    destination = urlparse(final)
+    same_host = final_host.removeprefix("www.") == host.removeprefix("www.")
+    if (
+        st is not None
+        and st >= 400
+        and requested.scheme == "http"
+        and destination.scheme == "https"
+        and same_host
+    ):
+        return "WORKING", f"OK (redirects to {final})"
+    if (
+        host == "forms.gle"
+        and final_host == "docs.google.com"
+        and "/forms/" in urlparse(final).path
+    ):
+        return "WORKING", f"OK (redirects to {final})"
     if err:
         if social and err in ("Timeout", "Connection Error"):
             return "CHECK MANUALLY", f"{host} did not answer the automated check ({err})"
@@ -337,7 +372,19 @@ def _kopema_sitemap_exception(page_url: str, found_on: str, found_at: str) -> st
     return ""
 
 
-OK_EXCEPTION_RULES = (_hidden_link_exception, _sitemap_hello_world_exception, _kopema_sitemap_exception)
+def _rera_karnataka_exception(page_url: str, found_on: str, found_at: str) -> str:
+    host = (urlparse(page_url).hostname or "").lower().removeprefix("www.")
+    if host == "rera.karnataka.gov.in":
+        return "OK (Karnataka RERA portal; exception)"
+    return ""
+
+
+OK_EXCEPTION_RULES = (
+    _hidden_link_exception,
+    _sitemap_hello_world_exception,
+    _kopema_sitemap_exception,
+    _rera_karnataka_exception,
+)
 
 
 def apply_ok_exceptions(result: str, text: str, page_url: str, found_on: str, found_at: str) -> tuple[str, str]:

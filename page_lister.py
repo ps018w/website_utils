@@ -9,6 +9,7 @@ Output (folder ./reports):
 Email (OFF by default):
     python page_lister.py --email                      # after a successful run, e-mail the CSV to premshaw.ai@gmail.com and rajnandni.ai@gmail.com
     python page_lister.py --site 1 --email             # TEST: crawl only site 1 and send the e-mail (subject starts with [TEST])
+    python page_lister.py --recheck --email            # re-check issue rows, remove working rows, then e-mail updated reports
     python page_lister.py --test-email                 # only check the e-mail login, no crawling
   Needs two environment variables (see the message printed if they are missing):
     EMAIL_USER          the Gmail address that sends the mail
@@ -34,6 +35,7 @@ import re
 import smtplib
 import ssl
 import socket
+import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -42,6 +44,8 @@ from email.message import EmailMessage
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urldefrag, urljoin, urlparse
+
+import zipfile
 
 import httpx
 import yaml
@@ -822,10 +826,26 @@ class BrowserFetcher:
             await self.gate.wait(url)
             async with self.psem:
                 page = await self.ctx.new_page()
+                responses = []
+
+                def record_response(response):
+                    responses.append((response.url, response.status))
+
+                page.on("response", record_response)
                 try:
                     resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.cfg["probe_goto_timeout_ms"])
                     out["status"] = resp.status if resp else None
                     out["final"] = urldefrag(page.url)[0]
+                    await asyncio.sleep(self.cfg["probe_settle_seconds"])
+
+                    if urlparse(url).hostname == "forms.gle":
+                        google_responses = [
+                            status for response_url, status in responses
+                            if urlparse(response_url).hostname == "docs.google.com"
+                            and "/forms/" in urlparse(response_url).path
+                        ]
+                        if google_responses:
+                            out["status"] = google_responses[-1]
                     if out["status"] and out["status"] < 400:
                         try:
                             await page.wait_for_load_state("load", timeout=self.cfg["probe_load_wait_ms"])
@@ -1081,6 +1101,20 @@ def apply_status_config(cfg: dict):
 def status_text(res: dict, internal: bool, requested: str = "") -> str:
     """Human readable result of opening a URL (nothing is filled in or submitted). `requested` = the URL (optional)."""
     st, err = res.get("status"), res.get("error")
+    final = res.get("final", "")
+    if st is not None and st >= 400 and final:
+        source = urlparse(requested)
+        destination = urlparse(final)
+        source_host = (source.hostname or "").lower().removeprefix("www.")
+        final_host = (destination.hostname or "").lower().removeprefix("www.")
+        if source.scheme == "http" and destination.scheme == "https" and source_host == final_host:
+            return f"OK (redirects to {final})"
+    if (
+        host_key(requested) == "forms.gle"
+        and host_key(final) == "docs.google.com"
+        and "/forms/" in urlparse(final).path
+    ):
+        return f"OK (redirects to {final})"
     if err:
         return f"Not loading - {err}"
     if st is None:
@@ -1109,6 +1143,21 @@ def row_status(r: dict) -> str:
     if exception_status:
         return exception_status
     st = r.get("HTTP Status")
+    redirects = r.get("Redirects To", "")
+    if redirects:
+        source = urlparse(r.get("Page URL", ""))
+        destination = urlparse(redirects)
+        source_host = (source.hostname or "").lower().removeprefix("www.")
+        final_host = (destination.hostname or "").lower().removeprefix("www.")
+        if source.scheme == "http" and destination.scheme == "https" and source_host == final_host:
+            return f"OK (redirects to {redirects})"
+        final_host = (urlparse(redirects).hostname or "").lower()
+        if (
+            (urlparse(r.get("Page URL", "")).hostname or "").lower() == "forms.gle"
+            and final_host == "docs.google.com"
+            and "/forms/" in urlparse(redirects).path
+        ):
+            return f"OK (redirects to {redirects})"
     if isinstance(st, int):
         if st >= 400:
             return f"Not loading - HTTP {st} {httpx.codes.get_reason_phrase(st)}".strip()
@@ -1128,9 +1177,17 @@ def _sitemap_only_exception(page_url: str, found_on: str, found_at: str) -> str:
     return "OK (sitemap-only page; no page links to it)" if found_on == "sitemap.xml" else ""
 
 
+def _rera_karnataka_exception(page_url: str, found_on: str, found_at: str) -> str:
+    host = (urlparse(page_url).hostname or "").lower().removeprefix("www.")
+    if host == "rera.karnataka.gov.in":
+        return "OK (Karnataka RERA portal; exception)"
+    return ""
+
+
 OK_EXCEPTION_RULES = (
     _hidden_link_exception,
     _sitemap_only_exception,
+    _rera_karnataka_exception,
 )
 
 
@@ -1140,6 +1197,16 @@ def ok_exception_status(page_url: str, found_on: str, found_at: str) -> str:
         if status:
             return status
     return ""
+
+
+def row_status_sort_key(row: dict) -> int:
+    """Order a site report as: NOT OK, OK with an exception, then remaining rows."""
+    status = str(row.get("Status") or "").strip()
+    if status.startswith("OK ("):
+        return 1
+    if status.startswith("OK") or status.startswith("Not checked"):
+        return 2
+    return 0
 
 
 def build_site_rows(site: dict, rows: list[dict], ext: dict) -> list[dict]:
@@ -1166,7 +1233,7 @@ def build_site_rows(site: dict, rows: list[dict], ext: dict) -> list[dict]:
         for u in urls:
             status = ok_exception_status(u, first, ext[u].get("where", "")) or ext[u].get("status", "")
             out.append(line(first, u, status, first, found_at=ext[u].get("where", "")))
-    return out
+    return sorted(out, key=row_status_sort_key)
 
 
 def write_site_file(folder: Path, site: dict, rows: list[dict], cols: list[str] = COLS):
@@ -1225,6 +1292,70 @@ def rewrite_sorted(live: "LiveCsv", cols: list[str], rows: list[dict]) -> Path:
         os.replace(tmp, alt)
         log.warning("%s is open in Excel - sorted copy saved as %s", live.path.name, alt.name)
         return alt
+
+
+def rewrite_fixed_csv(path: Path, cols: list[str], rows: list[dict]) -> Path:
+    """Overwrite the named recheck report; repeated runs replace, rather than append."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        alt = path.with_name(path.stem + "_updated.csv")
+        os.replace(tmp, alt)
+        log.warning("%s is open in Excel - recheck copy saved as %s", path.name, alt.name)
+        return alt
+    return path
+
+
+def read_recheck_working(path: Path) -> set[tuple[str, str]]:
+    """Read recheck CSV rows that passed and return (Site #, Page URL) keys."""
+    if not path.exists():
+        return set()
+    text = path.read_text(encoding="utf-8-sig")
+    reader = csv.DictReader(text.splitlines(), delimiter=",")
+    working = set()
+    for r in reader:
+        if (r.get("Result") or "").strip().upper() == "WORKING":
+            sid = (r.get("Site #") or "").strip()
+            url = (r.get("Page URL") or "").strip()
+            if sid and url:
+                working.add((sid, url))
+    return working
+
+
+def _csv_row_count(path: Path) -> int:
+    if not path.exists():
+        return 0
+    text = path.read_text(encoding="utf-8-sig")
+    return sum(1 for _ in csv.DictReader(text.splitlines(), delimiter=","))
+
+
+def run_recheck(args, issue_path: Path) -> tuple[set[tuple[str, str]], list[Path]]:
+    """Run recheck.py and return its working-row keys plus generated report paths."""
+    cmd = [sys.executable, str(ROOT / "recheck.py"), "--input", str(issue_path)]
+    if args.site:
+        cmd += ["--site", *[str(s) for s in args.site]]
+    cmd += ["--engine", args.engine]
+    if args.proxy:
+        cmd += ["--proxy", args.proxy]
+    if args.show_browser:
+        cmd.append("--show-browser")
+
+    log.info("Rechecking %d issue row(s) with recheck.py", _csv_row_count(issue_path))
+    result = subprocess.run(cmd, cwd=ROOT)
+    if result.returncode != 0:
+        raise RuntimeError(f"recheck.py exited with status {result.returncode}")
+
+    day = datetime.now().strftime("%Y-%m-%d")
+    all_path = issue_path.parent / f"recheck_{day}.csv"
+    bad_path = issue_path.parent / f"recheck_still_failing_{day}.csv"
+    if not all_path.exists():
+        raise RuntimeError(f"recheck.py did not create {all_path}")
+    return read_recheck_working(all_path), [all_path, bad_path] if bad_path.exists() else [all_path]
 
 
 # ----------------------------------------------------------------------------------------------- e-mail
@@ -1306,7 +1437,10 @@ def send_email(es: dict, subject: str, body: str, attachments: list[Path], html:
         msg.add_alternative(html.replace("</body>", f"<p>{html_lib.escape(note)}</p></body>") if note else html,
                             subtype="html")
     for name, data in files:
-        msg.add_attachment(data, maintype="text", subtype="csv", filename=name)
+        if name.lower().endswith(".zip"):
+            msg.add_attachment(data, maintype="application", subtype="zip", filename=name)
+        else:
+            msg.add_attachment(data, maintype="text", subtype="csv", filename=name)
     try:
         import truststore
         ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)      # company proxies: use the OS certificate store
@@ -1635,6 +1769,63 @@ async def amain(args):
     if not args.site:
         _write_issue_csv(out_dir / "issues_latest.csv", issue_rows)
 
+    recheck_paths: list[Path] = []
+    recheck_summary = ""
+    if args.recheck:
+        if not issue_rows:
+            log.info("Recheck: no NOT OK issue rows; skipping recheck.py")
+            recheck_summary = "Recheck: no issue rows to check"
+            recheck_all_path = out_dir / f"all_pages_{day}{tag}_recheck.csv"
+            p1_recheck = rewrite_fixed_csv(recheck_all_path, cols, final_rows)
+            recheck_issue_path = out_dir / f"issues_{day}{tag}_recheck.csv"
+            recheck_issue_path = _write_issue_csv(recheck_issue_path, issue_rows)
+            recheck_latest_path = out_dir / "issues_latest_recheck.csv"
+            _write_issue_csv(recheck_latest_path, issue_rows)
+        else:
+            try:
+                working, recheck_paths = run_recheck(args, issues_path)
+                recheck_outcomes = outcomes
+                if working:
+                    recheck_summary = f"Recheck: {len(working)} working row(s) resolved"
+                    updated_outcomes = []
+                    for site, rows, secs, ext in outcomes:
+                        filtered_rows = [
+                            r for r in rows
+                            if (str(site["id"]), str(r["Page URL"])) not in working
+                        ]
+                        filtered_ext = {
+                            u: e for u, e in ext.items()
+                            if (str(site["id"]), str(u)) not in working
+                        }
+                        updated_outcomes.append((site, filtered_rows, secs, filtered_ext))
+                    recheck_outcomes = updated_outcomes
+                    log.info("Recheck resolved %d working row(s); created fixed recheck report CSV files", len(working))
+                else:
+                    log.info("Recheck found no working rows; issue and all-pages CSV files were unchanged")
+                    recheck_summary = "Recheck: no working rows found"
+
+                recheck_final_rows = []
+                for site, rows, secs, ext in sorted(recheck_outcomes, key=sid):
+                    recheck_final_rows.extend(build_site_rows(site, rows, ext))
+                recheck_all_path = out_dir / f"all_pages_{day}{tag}_recheck.csv"
+                p1_recheck = rewrite_fixed_csv(recheck_all_path, cols, recheck_final_rows)
+                recheck_issue_rows = issue_rows_from(recheck_final_rows, sites)
+                recheck_issue_path = out_dir / f"issues_{day}{tag}_recheck.csv"
+                recheck_issue_path = _write_issue_csv(recheck_issue_path, recheck_issue_rows)
+                recheck_latest_path = out_dir / "issues_latest_recheck.csv"
+                _write_issue_csv(recheck_latest_path, recheck_issue_rows)
+
+                outcomes = recheck_outcomes
+                final_rows = recheck_final_rows
+                issue_rows = recheck_issue_rows
+                p1 = p1_recheck
+                issues_path = recheck_issue_path
+            except Exception as e:  # noqa
+                log.error("Recheck FAILED: %s - original crawl CSV files and issue report were kept", e)
+                recheck_summary = f"Recheck failed: {e}"
+
+    total = sum(len(rows) for site, rows, secs, ext in outcomes)
+    total_ext = sum(len(ext) for site, rows, secs, ext in outcomes)
     bad = sum(1 for r in final_rows if r["Status"].startswith("Not loading"))
     manual = sum(1 for r in final_rows if r["Status"].startswith("Check manually"))
     log.info("DONE in %.1f min | %d sites | TOTAL pages: %d | TOTAL external links: %d",
@@ -1648,6 +1839,12 @@ async def amain(args):
              "" if args.site else f"   (also saved as {out_dir / 'issues_latest.csv'})")
 
     if es is not None:                              # --email: the run finished, so send the report
+        zip_path = out_dir / f"by_site_{day}{tag}.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in sorted(by_site.glob("*.csv")):
+                zf.write(f, f.name)
+        log.info("Zipped per-site files: %s (%d files)", zip_path.name, len(list(by_site.glob("*.csv"))))
+
         summary = summarize_sites(sorted(outcomes, key=sid), notes)
         n_ok = sum(r["status"] == "OK" for r in summary)
         n_iss = sum(r["status"] == "ISSUES" for r in summary)
@@ -1656,18 +1853,35 @@ async def amain(args):
         head = [f"Website check finished on {datetime.now():%Y-%m-%d %H:%M} "
                 f"({'TEST run - ' if args.site else ''}{'browser' if args.browser else 'HTTP'} mode, {mins:.1f} min).",
                 f"Sites checked: {len(summary)}   |   OK: {n_ok}   |   With issues: {n_iss}   |   To check: {n_chk}"]
+        if recheck_summary:
+            head.append(recheck_summary)
         if unreachable:
             head.append(f"Not reachable (probably blocking this server for a while): site(s) {' '.join(unreachable)}. "
                         f"Run again later:  python page_lister.py --site {' '.join(unreachable)}")
+        attachment_parts = [
+            f"{Path(p1).name} (all rows)",
+            f"{Path(issues_path).name} ({len(issue_rows)} rows that are not OK)",
+            f"{zip_path.name} (per-site CSVs)",
+        ]
+        recheck_latest_path = out_dir / "issues_latest_recheck.csv"
+        if args.recheck and recheck_latest_path.exists():
+            attachment_parts.append(recheck_latest_path.name)
+        attachment_parts.extend(Path(p).name for p in recheck_paths)
         text_body, html_body = render_email_table(
-            summary, head, f"{Path(p1).name} (all rows)  +  {Path(issues_path).name} ({len(issue_rows)} rows that are not OK)",
+            summary, head, "  +  ".join(attachment_parts),
             footer="Attached")
         prefix = "[TEST] " if args.site else ""
         subject = (f"{prefix}Website check {day}: {n_ok}/{len(summary)} sites OK"
                    + (f", {n_iss} with issues" if n_iss else "") + (f", {n_chk} to check" if n_chk else ""))
+        if recheck_summary.startswith("Recheck:") and "working row(s) resolved" in recheck_summary:
+            subject += f", recheck updated"
         try:
-            send_email(es, subject, text_body, [Path(p1), Path(issues_path)], html=html_body)
-            log.info("E-mail sent to %s (attached %s and %s)", ", ".join(es["to"]), Path(p1).name, Path(issues_path).name)
+            attachments = [Path(p1), Path(issues_path), zip_path] + recheck_paths
+            if args.recheck and recheck_latest_path.exists() and recheck_latest_path not in attachments:
+                attachments.append(recheck_latest_path)
+            send_email(es, subject, text_body, attachments, html=html_body)
+            log.info("E-mail sent to %s (attached %s)", ", ".join(es["to"]),
+                     ", ".join(Path(p).name for p in attachments))
         except Exception as e:  # noqa
             log.error("E-mail FAILED (the CSV files are saved, nothing is lost): %s\n%s", e, email_error_hint(e))
 
@@ -1702,6 +1916,8 @@ def main():
     ap.add_argument("--trace", action="store_true",
                     help="add the columns 'Found On' (page that links to it) and 'Redirects To' to the CSV files")
     ap.add_argument("--no-check-external", action="store_true", help="do not open external links/forms (faster)")
+    ap.add_argument("--recheck", action="store_true",
+                    help="after creating the issue CSV, run recheck.py and remove working rows from the reports")
     ap.add_argument("--with-status", action="store_true", help=argparse.SUPPRESS)   # (Status is always included now)
     load_env_file(ROOT / "config.env")
     args = ap.parse_args()

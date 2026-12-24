@@ -1,0 +1,39 @@
+name: Page Lister
+
+on:
+  schedule:
+    - cron: '30 0 * * *'   # 6:00 AM IST (UTC+5:30)
+    - cron: '30 12 * * *'  # 6:00 PM IST (UTC+5:30)
+  workflow_dispatch:        # allow manual runs from GitHub UI
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt httpx truststore
+
+      - name: Run page lister
+        env:
+          EMAIL_USER: ${{ secrets.EMAIL_USER }}
+          EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
+        run: python page_lister.py --http --email
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-${{ github.run_id }}
+          path: reports/
+          retention-days: 30
