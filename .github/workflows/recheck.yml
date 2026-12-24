@@ -1,0 +1,65 @@
+name: Recheck Issues
+
+on:
+  workflow_dispatch:
+    inputs:
+      site:
+        description: 'Site number(s) to recheck (e.g. 3  or  1 2 5). Leave blank for ALL sites in the issues file.'
+        required: false
+        default: ''
+      tabs:
+        description: 'Browser tabs open at the same time (default 4, raise for speed).'
+        required: false
+        default: '4'
+      timeout:
+        description: 'Seconds before a page counts as timed out (default 45).'
+        required: false
+        default: '45'
+
+jobs:
+  recheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt httpx truststore
+          python -m playwright install chromium --with-deps
+
+      - name: Check issues file exists
+        run: |
+          if [ ! -f reports/issues_latest.csv ]; then
+            echo "ERROR: reports/issues_latest.csv not found."
+            echo "Run the Page Lister workflow first to generate it."
+            exit 1
+          fi
+          echo "Issues file found: $(wc -l < reports/issues_latest.csv) rows"
+
+      - name: Run recheck
+        run: |
+          ARGS="--input reports/issues_latest.csv"
+          ARGS="$ARGS --engine chromium"
+          ARGS="$ARGS --tabs ${{ github.event.inputs.tabs }}"
+          ARGS="$ARGS --timeout ${{ github.event.inputs.timeout }}"
+          SITE="${{ github.event.inputs.site }}"
+          [ -n "$SITE" ] && ARGS="$ARGS --site $SITE"
+          echo "Running: python recheck.py $ARGS"
+          python recheck.py $ARGS
+
+      - name: Upload recheck reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recheck-${{ github.run_id }}
+          path: reports/recheck*.csv
+          retention-days: 30

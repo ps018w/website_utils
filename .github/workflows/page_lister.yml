@@ -78,6 +78,15 @@ jobs:
           [ "${{ github.event.inputs.trace }}"             = "true" ] && ARGS="$ARGS --trace"
           echo "Running: python page_lister.py $ARGS"
           python page_lister.py $ARGS
+          
+      - name: Save issues_latest.csv to repo
+        if: always()
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f reports/issues_latest.csv 2>/dev/null || true
+          git diff --cached --quiet || git commit -m "chore: update issues_latest.csv [skip ci]"
+          git push || true
 
       - name: Upload reports
         if: always()

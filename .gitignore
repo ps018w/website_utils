@@ -9,7 +9,8 @@ __pycache__/
 .venv/
 venv/
 env/
-
+reports/*
+!reports/issues_latest.csv
 # Local configuration and secrets
 .env
 *.env
