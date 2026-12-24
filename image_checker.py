@@ -38,10 +38,17 @@ import re
 import smtplib
 import ssl
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import urlparse
+
+try:
+    from PIL import Image, ImageChops
+    import imagehash as _imagehash
+    _HAS_PIL = True
+except ImportError:
+    _HAS_PIL = False
 
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Error as PwError
 
@@ -140,8 +147,12 @@ _FIND_BROKEN_VIDEO_JS = """
 FIELDNAMES = [
     "Date", "Site #", "Site Name", "Page URL", "Issue Type",
     "Element Src", "Alt", "ID", "Class", "Reason",
-    "Screenshot", "Page Error",
+    "Screenshot", "Page Error", "Visual Change", "Diff Screenshot",
 ]
+
+# Visual diff tuning
+_HASH_THRESHOLD = 8    # phash distance 0–64; ≤ this = "looks the same"
+_MIN_DIFF_AREA  = 300  # ignore changed bounding boxes smaller than this px²
 
 
 def safe_filename(url: str, max_len: int = 120) -> str:
@@ -285,6 +296,9 @@ async def worker(
     done_counter: list,
     total: int,
     parent_domains: set[str],
+    baseline_today: Path | None = None,
+    baseline_yest: Path | None = None,
+    diff_dir: Path | None = None,
 ) -> list[dict]:
     url = row["Page URL"]
     netloc = urlparse(url).netloc.lower()
@@ -295,10 +309,24 @@ async def worker(
         log.debug("[%d/%d] skip (external)  %s", done_counter[0], total, url)
         return []
 
+    visual_changed, diff_ss = False, ""
+
     async with sem:
         page = await context.new_page()
         try:
             issues, err = await check_page(page, url, screenshots_dir, timeout_ms)
+
+            # --- visual diff: baseline this page and compare with yesterday ----
+            if baseline_today is not None:
+                slug = safe_filename(url)
+                today_png = str(baseline_today / f"{slug}_full.png")
+                ok = await _take_baseline(page, today_png)
+                if ok and baseline_yest is not None and diff_dir is not None:
+                    yest_png = str(baseline_yest / f"{slug}_full.png")
+                    if Path(yest_png).exists():
+                        diff_png = str(diff_dir / f"{slug}_diff.png")
+                        visual_changed, diff_ss = _compare_baselines(
+                            today_png, yest_png, diff_png)
         finally:
             await page.close()
 
@@ -321,26 +349,32 @@ async def worker(
     }
     results: list[dict] = []
 
+    vc_val = ("yes" if visual_changed else "no") if (baseline_yest is not None) else ""
+
     if issues:
         for iss in issues:
             results.append({**base,
-                "Issue Type":  iss["type"],
-                "Element Src": iss["src"],
-                "Alt":         iss.get("alt", ""),
-                "ID":          iss.get("id", ""),
-                "Class":       iss.get("className", ""),
-                "Reason":      iss["reason"],
-                "Screenshot":  iss.get("screenshot", ""),
-                "Page Error":  "",
+                "Issue Type":     iss["type"],
+                "Element Src":    iss["src"],
+                "Alt":            iss.get("alt", ""),
+                "ID":             iss.get("id", ""),
+                "Class":          iss.get("className", ""),
+                "Reason":         iss["reason"],
+                "Screenshot":     iss.get("screenshot", ""),
+                "Page Error":     "",
+                "Visual Change":  vc_val,
+                "Diff Screenshot": diff_ss,
             })
     else:
         results.append({**base,
-            "Issue Type":  "page-error" if err else "ok",
-            "Element Src": "",
+            "Issue Type":     "page-error" if err else "ok",
+            "Element Src":    "",
             "Alt": "", "ID": "", "Class": "",
-            "Reason":      err if err else "",
-            "Screenshot":  "",
-            "Page Error":  err,
+            "Reason":         err if err else "",
+            "Screenshot":     "",
+            "Page Error":     err,
+            "Visual Change":  vc_val,
+            "Diff Screenshot": diff_ss,
         })
 
     return results
@@ -448,12 +482,26 @@ async def amain(args: argparse.Namespace) -> int:
              len(parent_domains) // 2, len(rows) - n_external, n_external)
 
     # --- output paths ------------------------------------------------------------
-    day = datetime.now().strftime("%Y-%m-%d")
+    day       = datetime.now().strftime("%Y-%m-%d")
+    yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
     reports_dir = ROOT / "reports"
     reports_dir.mkdir(exist_ok=True)
     screenshots_dir = reports_dir / "screenshots"
     screenshots_dir.mkdir(exist_ok=True)
     out_csv = reports_dir / f"broken_images_{day}.csv"
+
+    # Visual-diff baseline folders
+    baselines_root   = reports_dir / "screenshots" / "baselines"
+    baseline_today   = baselines_root / day
+    baseline_yest    = baselines_root / yesterday
+    diff_dir         = reports_dir / "screenshots" / "diffs" / day
+    baseline_today.mkdir(parents=True, exist_ok=True)
+    diff_dir.mkdir(parents=True, exist_ok=True)
+    has_yesterday = baseline_yest.exists() and any(baseline_yest.iterdir())
+    if not has_yesterday:
+        log.info("No yesterday baseline found (%s) — visual diff will be skipped this run", baseline_yest)
+    else:
+        log.info("Yesterday baseline: %s — visual diff enabled", baseline_yest)
 
     # --- run Playwright ----------------------------------------------------------
     headless = args.headless.lower() not in ("false", "no", "0")
@@ -480,7 +528,10 @@ async def amain(args: argparse.Namespace) -> int:
 
         tasks = [
             worker(sem, context, row, screenshots_dir, timeout_ms,
-                   done_counter, len(rows), parent_domains)
+                   done_counter, len(rows), parent_domains,
+                   baseline_today=baseline_today,
+                   baseline_yest=baseline_yest if has_yesterday else None,
+                   diff_dir=diff_dir)
             for row in rows
         ]
         gathered = await asyncio.gather(*tasks, return_exceptions=True)
@@ -504,32 +555,33 @@ async def amain(args: argparse.Namespace) -> int:
         writer.writeheader()
         writer.writerows(write_rows)
 
-    n_pages_broken = len({r["Page URL"] for r in all_results if r["Issue Type"] not in ("ok", "page-error", "")})
-    n_pages_error  = len({r["Page URL"] for r in all_results if r["Page Error"]})
-    n_broken_imgs  = sum(1 for r in all_results if r["Issue Type"] == "broken-image")
-    n_broken_vids  = sum(1 for r in all_results if r["Issue Type"] in ("broken-video", "broken-iframe-video"))
-    n_redirects    = sum(1 for r in all_results if r["Issue Type"] == "redirect-external")
+    n_pages_broken  = len({r["Page URL"] for r in all_results if r["Issue Type"] not in ("ok", "page-error", "")})
+    n_pages_error   = len({r["Page URL"] for r in all_results if r["Page Error"]})
+    n_broken_imgs   = sum(1 for r in all_results if r["Issue Type"] == "broken-image")
+    n_broken_vids   = sum(1 for r in all_results if r["Issue Type"] in ("broken-video", "broken-iframe-video"))
+    n_redirects     = sum(1 for r in all_results if r["Issue Type"] == "redirect-external")
+    n_visual_change = len({r["Page URL"] for r in all_results if r.get("Visual Change") == "yes"})
 
     log.info(
-        "DONE | %d pages checked | %d pages with issues "
+        "DONE | %d pages checked | %d with media issues "
         "(%d broken images, %d broken videos, %d bad redirects) | "
-        "%d page errors | report → %s",
+        "%d visual changes vs yesterday | %d page errors | report → %s",
         len(rows) - n_external, n_pages_broken,
         n_broken_imgs, n_broken_vids, n_redirects,
-        n_pages_error, out_csv,
+        n_visual_change, n_pages_error, out_csv,
     )
 
     # --- send e-mail -------------------------------------------------------------
     if args.email:
-        status_tag = "PROBLEMS FOUND" if (n_pages_broken or n_pages_error) else "All OK"
+        status_tag = "PROBLEMS FOUND" if (n_pages_broken or n_pages_error or n_visual_change) else "All OK"
         subject = (
             f"Image Checker — {datetime.now():%Y-%m-%d} | {status_tag} | "
-            f"{n_pages_broken} broken-image page(s), {n_pages_error} error(s)"
+            f"{n_pages_broken} broken-image page(s), {n_visual_change} visual change(s), {n_pages_error} error(s)"
         )
         n_visited = len(rows) - n_external
         plain, html = _build_email_body(
             all_results, n_visited, n_pages_broken,
-            n_broken_imgs, n_broken_vids, n_redirects, n_pages_error, out_csv
+            n_broken_imgs, n_broken_vids, n_redirects, n_pages_error, n_visual_change, out_csv
         )
         try:
             note = _send_email(es, subject, plain, [out_csv], html=html)
@@ -666,6 +718,7 @@ def _build_email_body(
     n_broken_vids: int,
     n_redirects: int,
     n_error_pages: int,
+    n_visual_changes: int,
     out_csv: Path,
 ) -> tuple[str, str]:
     """Return (plain_text, html) for the summary e-mail."""
@@ -674,6 +727,7 @@ def _build_email_body(
 
     issue_rows   = [r for r in all_results if r["Issue Type"] not in ("ok", "page-error", "")]
     error_rows   = [r for r in all_results if r["Page Error"] and r["Issue Type"] == "page-error"]
+    visual_rows  = [r for r in all_results if r.get("Visual Change") == "yes"]
 
     # ---- plain text ----
     lines = [
@@ -683,6 +737,7 @@ def _build_email_body(
         f"    broken images      : {n_broken_imgs}",
         f"    broken videos      : {n_broken_vids}",
         f"    bad redirects      : {n_redirects}",
+        f"  Visual changes (vs yesterday) : {n_visual_changes}",
         f"  Page errors          : {n_error_pages}", "",
     ]
     if issue_rows:
@@ -717,6 +772,7 @@ def _build_email_body(
         "broken-iframe-video": ("#e67e22", "Video not loading"),
         "redirect-external":   ("#8e44ad", "Bad redirect"),
         "page-error":          ("#95a5a6", "Page error"),
+        "visual-change":       ("#2980b9", "Visual change"),
     }
 
     rows_html = ""
@@ -743,6 +799,22 @@ def _build_email_body(
             f"<td></td></tr>\n"
         )
 
+    seen_vc: set[str] = set()
+    for r in visual_rows:
+        if r["Page URL"] in seen_vc:
+            continue
+        seen_vc.add(r["Page URL"])
+        badge = "<span style='background:#2980b9;color:#fff;padding:2px 6px;border-radius:3px;font-size:11px'>Visual change</span>"
+        ds = r.get("Diff Screenshot", "")
+        ss = f'<a href="file:///{_esc(ds)}">diff</a>' if ds else "(no diff image)"
+        rows_html += (
+            f"<tr><td>{badge}</td>"
+            f"<td>{_esc(r['Site Name'])}</td>"
+            f"<td><a href='{_esc(r['Page URL'])}'>{_esc(r['Page URL'][:60])}</a></td>"
+            f"<td colspan='2'>Page looks different from yesterday</td>"
+            f"<td>{ss}</td></tr>\n"
+        )
+
     table = ""
     if rows_html:
         table = f"""
@@ -762,6 +834,7 @@ def _build_email_body(
   <tr><td><b>Broken images</b></td><td>{n_broken_imgs}</td></tr>
   <tr><td><b>Broken videos</b></td><td>{n_broken_vids}</td></tr>
   <tr><td><b>Bad redirects</b></td><td>{n_redirects}</td></tr>
+  <tr><td><b>Visual changes (vs yesterday)</b></td><td style="color:#2980b9"><b>{n_visual_changes}</b></td></tr>
   <tr><td><b>Page errors</b></td><td>{n_error_pages}</td></tr>
   <tr><td><b>Status</b></td><td style="color:{status_color}"><b>{_esc(status_text)}</b></td></tr>
 </table>
@@ -775,15 +848,78 @@ def _build_email_body(
 # ---------------------------------------------------------------------------
 
 
+async def _take_baseline(page: Page, path: str) -> bool:
+    """Take a full-page screenshot for visual-diff baseline. Returns True on success."""
+    try:
+        await page.evaluate("window.scrollTo(0, 0)")
+        await page.wait_for_timeout(300)
+        await page.screenshot(path=path, full_page=True, timeout=20000)
+        return True
+    except Exception as exc:
+        log.debug("Baseline screenshot failed for %s: %s", path, exc)
+        return False
+
+
+def _compare_baselines(today_png: str, yesterday_png: str, diff_png: str) -> tuple[bool, str]:
+    """
+    Compare today's full-page screenshot against yesterday's.
+    Returns (changed, diff_screenshot_path).
+    diff_png is the path where the cropped changed region will be saved.
+    """
+    if not _HAS_PIL:
+        return False, ""
+    try:
+        img_now  = Image.open(today_png).convert("RGB")
+        img_prev = Image.open(yesterday_png).convert("RGB")
+
+        # Quick perceptual hash check first
+        if (_imagehash.phash(img_now) - _imagehash.phash(img_prev)) <= _HASH_THRESHOLD:
+            return False, ""
+
+        # Pad both to the same canvas size for a pixel-level diff
+        w = max(img_now.width,  img_prev.width)
+        h = max(img_now.height, img_prev.height)
+        if img_now.size != (w, h):
+            c = Image.new("RGB", (w, h), (255, 255, 255))
+            c.paste(img_now, (0, 0))
+            img_now = c
+        if img_prev.size != (w, h):
+            c = Image.new("RGB", (w, h), (255, 255, 255))
+            c.paste(img_prev, (0, 0))
+            img_prev = c
+
+        bbox = ImageChops.difference(img_now, img_prev).getbbox()
+        if bbox is None:
+            return False, ""
+
+        x1, y1, x2, y2 = bbox
+        if (x2 - x1) * (y2 - y1) < _MIN_DIFF_AREA:
+            return False, ""
+
+        # Pad the crop so there's context around the change
+        pad = 60
+        x1 = max(0, x1 - pad)
+        y1 = max(0, y1 - pad)
+        x2 = min(w, x2 + pad)
+        y2 = min(h, y2 + pad)
+        img_now.crop((x1, y1, x2, y2)).save(diff_png)
+        return True, diff_png
+    except Exception as exc:
+        log.debug("Visual diff comparison failed: %s", exc)
+        return False, ""
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Check every page URL for broken images using a real browser.",
     )
-    # Find the most recent all_pages CSV by default
-    default_input = "reports/all_pages_2026-12-21.csv"
-    latest = sorted(ROOT.glob("reports/all_pages_*.csv"))
-    if latest:
-        default_input = str(latest[-1].relative_to(ROOT))
+    # Prefer all_pages.csv (persistent canonical list) at the repo root;
+    # fall back to the newest dated reports/all_pages_*.csv.
+    if (ROOT / "all_pages.csv").exists():
+        default_input = "all_pages.csv"
+    else:
+        latest = sorted(ROOT.glob("reports/all_pages_*.csv"))
+        default_input = str(latest[-1].relative_to(ROOT)) if latest else "all_pages.csv"
 
     p.add_argument(
         "--input", default=default_input,
