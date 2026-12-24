@@ -1,0 +1,86 @@
+name: Pages Checker
+
+# 6:00 AM IST  = 00:30 UTC
+# 6:00 PM IST  = 12:30 UTC
+on:
+  schedule:
+    - cron: '30 0 * * 1-6'   # Mon–Sat 6:00 AM IST (00:30 UTC)
+    - cron: '30 12 * * 1-6'  # Mon–Sat 6:00 PM IST (12:30 UTC)
+  workflow_dispatch:
+    inputs:
+      site:
+        description: 'Site number(s) to check (e.g. 1  or  1 2 5). Leave blank for ALL sites.'
+        required: false
+        default: ''
+      email:
+        description: 'Send email with results after the run.'
+        required: false
+        type: boolean
+        default: true
+      http:
+        description: 'HTTP mode — faster, no browser (default). Uncheck to use a real Chromium browser.'
+        required: false
+        type: boolean
+        default: true
+      fast:
+        description: 'Fast mode — more parallel connections at once.'
+        required: false
+        type: boolean
+        default: false
+      gentle:
+        description: 'Gentle mode — slower, polite checks (use when sites return 429 rate-limit errors).'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90      # kill if still running after 90 min
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install playwright httpx openpyxl pyyaml truststore
+
+      - name: Install Playwright Chromium
+        run: playwright install chromium --with-deps
+
+      - name: Run pages checker
+        env:
+          EMAIL_USER:         ${{ secrets.EMAIL_USER }}
+          EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
+        run: |
+          ARGS="--engine chromium"
+          # scheduled runs always send email; manual runs use the checkbox
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.email }}" = "true" ]; then
+            ARGS="$ARGS --email"
+          fi
+          # HTTP mode: on by default; uncheck the box to use a real browser
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.http }}" != "false" ]; then
+            ARGS="$ARGS --http"
+          fi
+          SITE="${{ github.event.inputs.site }}"
+          [ -n "$SITE" ] && ARGS="$ARGS --site $SITE"
+          [ "${{ github.event.inputs.fast }}"   = "true" ] && ARGS="$ARGS --fast"
+          [ "${{ github.event.inputs.gentle }}" = "true" ] && ARGS="$ARGS --gentle"
+          echo "Running: python pages_checker.py $ARGS"
+          python pages_checker.py $ARGS
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        if: always()          # upload even when the checker found issues (exit 1)
+        with:
+          name: check-reports-${{ github.run_id }}
+          path: reports/
+          retention-days: 30

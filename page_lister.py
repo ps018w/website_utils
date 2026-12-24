@@ -1570,6 +1570,39 @@ def render_email_table(summary: list[dict], head: list[str], attach_name: str, f
     return "\n".join(text), html
 
 
+def merge_all_pages_csv(root_csv: Path, new_rows: list[dict], cols: list[str]) -> int:
+    """Append rows from new_rows whose (Site #, Page URL) pair is not already in root_csv.
+    Existing rows are never removed or updated — only new pages are added.
+    Returns the number of rows added."""
+    existing: set[tuple[str, str]] = set()
+    if root_csv.exists():
+        try:
+            with open(root_csv, newline="", encoding="utf-8-sig") as fh:
+                for r in csv.DictReader(fh):
+                    sid = str(r.get("Site #") or "").strip()
+                    url = str(r.get("Page URL") or "").strip()
+                    if sid and url:
+                        existing.add((sid, url))
+        except Exception as exc:
+            log.warning("Could not read %s for merge: %s — skipping merge", root_csv.name, exc)
+            return 0
+
+    to_add = [r for r in new_rows
+              if (str(r.get("Site #") or "").strip(),
+                  str(r.get("Page URL") or "").strip()) not in existing]
+    if not to_add:
+        return 0
+
+    first_write = not root_csv.exists()
+    with open(root_csv, "w" if first_write else "a",
+              newline="", encoding="utf-8-sig" if first_write else "utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+        if first_write:
+            w.writeheader()
+        w.writerows(to_add)
+    return len(to_add)
+
+
 async def amain(args):
     cfg = load_config(ROOT / args.config)
     apply_status_config(cfg)
@@ -1761,6 +1794,14 @@ async def amain(args):
         total += len(rows)
         total_ext += len(ext)
     p1 = rewrite_sorted(live, cols, final_rows)
+
+    # Merge newly discovered pages into the persistent all_pages.csv (never removes rows)
+    all_pages_csv = ROOT / "all_pages.csv"
+    n_added = merge_all_pages_csv(all_pages_csv, final_rows, cols)
+    if n_added:
+        log.info("all_pages.csv: %d new page(s) added → %s", n_added, all_pages_csv)
+    else:
+        log.info("all_pages.csv: no new pages found (file unchanged)")
 
     # rows that are NOT OK -> a separate file (for a later re-check script). The *_latest file is only
     # refreshed by a run over ALL sites, so a one-site test never overwrites it.
