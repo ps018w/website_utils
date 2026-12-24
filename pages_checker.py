@@ -41,6 +41,7 @@ import logging
 import re
 import sys
 import time
+import zipfile
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -555,12 +556,21 @@ async def amain(args):
         if n_ssl:
             head.append(f"SSL certificate problems: {n_ssl} URL(s) were opened with the SSL check BYPASSED "
                         f"(the certificate of the site is expired / invalid) - they are listed as issues below.")
-        text_body, html_body = render_email(summary, head, [p_iss.name])
+        zip_path = out_dir / f"check_by_site_{day}{tag}.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for file_path in sorted(check_dir.glob("*.csv")):
+                zf.write(file_path, file_path.name)
+        log.info("Zipped per-site check files: %s (%d files)", zip_path.name,
+                 len(list(check_dir.glob("*.csv"))))
+
+        attachments = [p_iss, p_res, zip_path]
+        text_body, html_body = render_email(summary, head, [p.name for p in attachments])
         subject = (f"{'[TEST] ' if args.site else ''}Website check {day}: {n_ok}/{len(summary)} sites OK"
                    + (f", {n_bad} Not OK" if n_bad else ""))
         try:
-            pl.send_email(es, subject, text_body, [p_iss], html=html_body)
-            log.info("E-mail sent to %s (attached %s)", ", ".join(es["to"]), p_iss.name)
+            pl.send_email(es, subject, text_body, attachments, html=html_body)
+            log.info("E-mail sent to %s (attached %s)", ", ".join(es["to"]),
+                     ", ".join(p.name for p in attachments))
         except Exception as e:  # noqa
             log.error("E-mail FAILED (the CSV files are saved, nothing is lost): %s\n%s", e, pl.email_error_hint(e))
 
