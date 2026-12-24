@@ -22,7 +22,7 @@ jobs:
           cache: 'pip'
 
       - name: Install dependencies
-        run: pip install -r requirement.txt httpx truststore
+        run: pip install -r requirements.txt httpx truststore
 
       - name: Run page lister
         env:
