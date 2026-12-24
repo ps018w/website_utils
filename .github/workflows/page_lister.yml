@@ -4,12 +4,47 @@ on:
   schedule:
     - cron: '30 0 * * *'   # 6:00 AM IST (UTC+5:30)
     - cron: '30 12 * * *'  # 6:00 PM IST (UTC+5:30)
-  workflow_dispatch:        # allow manual runs from GitHub UI
+  workflow_dispatch:
+    inputs:
+      site:
+        description: 'Site number(s) to crawl (e.g. 3  or  1 2 5). Leave blank for ALL sites.'
+        required: false
+        default: ''
+      email:
+        description: 'Send email with reports after the run.'
+        required: false
+        type: boolean
+        default: true
+      recheck:
+        description: 'Re-check failed rows after crawl and remove working ones from the report.'
+        required: false
+        type: boolean
+        default: false
+      no_check_external:
+        description: 'Skip checking external links (faster run).'
+        required: false
+        type: boolean
+        default: false
+      gentle:
+        description: 'Gentle mode — slower, polite crawl (use when a site blocks you).'
+        required: false
+        type: boolean
+        default: false
+      fast:
+        description: 'Fast mode — more parallel tabs, shorter waits.'
+        required: false
+        type: boolean
+        default: false
+      trace:
+        description: 'Trace mode — add "Found On" and "Redirects To" columns to the CSV.'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   crawl:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Check out repository
@@ -28,7 +63,21 @@ jobs:
         env:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
-        run: python page_lister.py --http --email
+        run: |
+          ARGS="--http"
+          # scheduled runs always send email; manual runs use the checkbox
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.email }}" = "true" ]; then
+            ARGS="$ARGS --email"
+          fi
+          SITE="${{ github.event.inputs.site }}"
+          [ -n "$SITE" ] && ARGS="$ARGS --site $SITE"
+          [ "${{ github.event.inputs.recheck }}"           = "true" ] && ARGS="$ARGS --recheck"
+          [ "${{ github.event.inputs.no_check_external }}" = "true" ] && ARGS="$ARGS --no-check-external"
+          [ "${{ github.event.inputs.gentle }}"            = "true" ] && ARGS="$ARGS --gentle"
+          [ "${{ github.event.inputs.fast }}"              = "true" ] && ARGS="$ARGS --fast"
+          [ "${{ github.event.inputs.trace }}"             = "true" ] && ARGS="$ARGS --trace"
+          echo "Running: python page_lister.py $ARGS"
+          python page_lister.py $ARGS
 
       - name: Upload reports
         if: always()
