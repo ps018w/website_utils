@@ -1,11 +1,11 @@
 name: Pages Checker
 
 # 6:00 AM IST  = 00:30 UTC
-# Temporary test run  = 18:18 UTC (23:48 IST)
+# 6:00 PM IST  = 12:30 UTC
 on:
   schedule:
     - cron: '30 0 * * 1-6'   # Mon–Sat 6:00 AM IST (00:30 UTC)
-    - cron: '18 18 * * 1-6'  # Temporary test: 23:48 IST (18:18 UTC)
+    - cron: '30 12 * * 1-6'  # Mon–Sat 6:00 PM IST (12:30 UTC)
   workflow_dispatch:
     inputs:
       site:
