@@ -14,6 +14,18 @@ URL. Use `--issues-input path\to\check_issues.csv` to select a specific report.
 The pages-checker email table includes a blank Screenshot column for manually
 adding uploaded links.
 
+To capture screenshots during the same Pages Checker run, use:
+
+```powershell
+python pages_checker.py --withsnapshot --email
+```
+
+As each site finishes checking, screenshots are captured for its issues using
+`issue_screenshot.py` and saved under `reports/issue_screenshots/`. The email
+Screenshot cell lists the captured image names, and the images are attached in
+a ZIP. In GitHub Actions, enable **Capture snapshots during checking** when
+manually running the Pages Checker workflow.
+
 When `pages_checker.py --email` runs, it also saves the plain-text and HTML
 email bodies in `reports/check_email_body_<date>.txt` and `.html` (with
 `_test` for a `--site` run). The latest full-run body is also saved as

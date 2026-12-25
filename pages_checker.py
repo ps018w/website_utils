@@ -244,7 +244,7 @@ def summarize(items, results, sites, skipped_sm, state_prev):
         if p["unverified"]:
             desc += f"; {p['unverified']} link{'s' if p['unverified'] != 1 else ''} block automated checks (not verified)"
         out.append({"id": sid, "name": s["name"], "website": s["url"], "status": "Not OK" if bullets else "OK",
-                    "bullets": bullets, "desc": desc, "n_issues": len(bullets)})
+                    "bullets": bullets, "desc": desc, "n_issues": len(bullets), "screenshots": []})
     return out
 
 
@@ -258,7 +258,7 @@ def render_email(summary, head, attach_names):
         if len(r["bullets"]) > MAX_BULLETS:
             text.append(f"       - ... and {len(r['bullets']) - MAX_BULLETS} more (all of them are in the attached CSV)")
         if r["bullets"]:
-            text.append("       Screenshot: [add link manually]")
+            text.append("       Screenshot: " + (", ".join(r.get("screenshots", [])) or "[add link manually]"))
         text.append(f"       {r['desc']}")
     text += ["", "All issues are in the attached CSV: " + ", ".join(attach_names)]
 
@@ -277,8 +277,9 @@ def render_email(summary, head, attach_names):
         else:
             issue = "NO Issue"
         color = "#FFC7CE" if r["status"] == "Not OK" else "#C6EFCE"
+        screenshot_names = html_lib.escape(", ".join(r.get("screenshots", [])))
         screenshot_cell = (
-            f"<td data-screenshot-site='{esc(r['id'])}' style='{td}'></td>"
+            f"<td data-screenshot-site='{esc(r['id'])}' style='{td}'>{screenshot_names}</td>"
             if r["bullets"] else f"<td style='{td}'></td>"
         )
         rows.append(f"<tr><td style='{td}'>{esc(r['id'])}</td><td style='{td}'>{esc(r['name'])}</td>"
@@ -506,6 +507,11 @@ async def amain(args):
     results: dict = {}
     finished = [0]
     sem = asyncio.Semaphore(cfg["browser_site_concurrency"] if browser else cfg["site_concurrency"])
+    snapshot_lock = asyncio.Lock()
+    snapshot_counts: dict[str, int] = {}
+    snapshot_paths: list[Path] = []
+    snapshots_by_site = defaultdict(list)
+    snapshot_dir = out_dir / "issue_screenshots"
 
     async def run_site(sid):
         async with sem:
@@ -518,6 +524,17 @@ async def amain(args):
             live_res.add(res_rows)
             live_iss.add(iss_rows)
             live_prog.add([prog_row(its, iss_rows)])
+            if args.withsnapshot and iss_rows:
+                from issue_screenshot import capture_issue_rows
+
+                async with snapshot_lock:
+                    capture_status, captured_paths = await capture_issue_rows(
+                        iss_rows, snapshot_dir, counts=snapshot_counts,
+                    )
+                snapshot_paths.extend(captured_paths)
+                snapshots_by_site[sid] = [path.name for path in captured_paths]
+                if capture_status:
+                    log.error("Some issue screenshots failed for site #%s (%s)", sid, its[0]["name"])
             finished[0] += 1
             log.info("[%d/%d] site %-3s %-32s %-6s | %d pages, %d external links | %d issue(s)", finished[0], len(order),
                      sid, its[0]["name"][:32], "Not OK" if iss_rows else "OK", sum(i["internal"] for i in its),
@@ -579,6 +596,24 @@ async def amain(args):
     log.info("All issues in one file: %s", p_iss)
     log.info("Every checked row     : %s", p_res)
 
+    snapshot_zip_path = None
+    if args.withsnapshot and snapshot_paths:
+        snapshot_zip_path = out_dir / f"issue_screenshots_{day}{tag}.zip"
+        try:
+            with zipfile.ZipFile(snapshot_zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
+                for image_path in dict.fromkeys(snapshot_paths):
+                    archive.write(image_path, image_path.name)
+        except OSError as e:
+            log.error("Could not create issue screenshot ZIP %s: %s", snapshot_zip_path, e)
+            snapshot_zip_path = None
+        else:
+            log.info("Zipped issue screenshots: %s", snapshot_zip_path.name)
+    elif args.withsnapshot:
+        log.info("No issue screenshots were captured.")
+
+    for row in summary:
+        row["screenshots"] = snapshots_by_site.get(row["id"], [])
+
     if es is not None:
         head = [f"Website check finished on {datetime.now():%Y-%m-%d %H:%M} ({'TEST run - ' if args.site else ''}"
                 f"{'browser' if browser else 'HTTP'} mode, {mins:.1f} min).",
@@ -597,6 +632,8 @@ async def amain(args):
                  len(list(check_dir.glob("*.csv"))))
 
         attachments = [p_iss, p_res, zip_path]
+        if snapshot_zip_path is not None:
+            attachments.insert(0, snapshot_zip_path)
         text_body, html_body = render_email(summary, head, [p.name for p in attachments])
         subject = (f"{'[TEST] ' if args.site else ''}Website check {day}: {n_ok}/{len(summary)} sites OK"
                    + (f", {n_bad} Not OK" if n_bad else ""))
@@ -606,9 +643,11 @@ async def amain(args):
         except OSError as e:
             log.error("Could not save reusable e-mail body: %s", e)
         try:
-            pl.send_email(es, subject, text_body, attachments, html=html_body)
+            attachment_note = pl.send_email(es, subject, text_body, attachments, html=html_body)
             log.info("E-mail sent to %s (attached %s)", ", ".join(es["to"]),
                      ", ".join(p.name for p in attachments))
+            if attachment_note:
+                log.warning("E-mail attachment note: %s", attachment_note)
         except Exception as e:  # noqa
             log.error("E-mail FAILED (the CSV files are saved, nothing is lost): %s\n%s", e, pl.email_error_hint(e))
 
@@ -633,6 +672,8 @@ def main():
     ap.add_argument("--gentle", action="store_true", help="slower and kinder to fragile servers")
     ap.add_argument("--include-sitemap-only", action="store_true", help="also test the pages no other page links to")
     ap.add_argument("--no-external", action="store_true", help="test only the pages of the sites")
+    ap.add_argument("--withsnapshot", action="store_true",
+                    help="capture issue screenshots as each site finishes checking")
     ap.add_argument("--recheck-wait", type=int, default=45, metavar="SEC",
                     help="seconds to wait before re-testing temporary failures (-1 = do not re-test; default 45)")
     ap.add_argument("--email", action="store_true", help="e-mail the result table + issues CSV (default: OFF)")

@@ -148,9 +148,10 @@ def _merge_saved_email_body(
         return f"<td{match.group(2)}>{html.escape(names)}</td>"
 
     html_body, _ = re.subn(
-        r"<td data-screenshot-site='([^']*)'([^>]*)></td>",
+        r"<td data-screenshot-site='([^']*)'([^>]*)>.*?</td>",
         replace_screenshot_cell,
         html_body,
+        flags=re.DOTALL,
     )
     if matched_sites != set(screenshots_by_site):
         return None
@@ -174,7 +175,7 @@ def _merge_saved_email_body(
         screenshot_line = next(
             (
                 index for index in range(site_start + 1, site_end)
-                if lines[index].startswith("       Screenshot: [add link manually]")
+                if lines[index].startswith("       Screenshot: ")
             ),
             None,
         )
@@ -226,7 +227,7 @@ async def _capture_all(
     timeout_seconds: int,
     concurrency: int,
     output_dir: Path,
-) -> int:
+) -> tuple[int, list[Path]]:
     from playwright.async_api import Error as PlaywrightError
     from playwright.async_api import async_playwright
 
@@ -234,6 +235,7 @@ async def _capture_all(
     semaphore = asyncio.Semaphore(concurrency)
     captured = [0]
     failed = [0]
+    captured_paths = []
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=True)
@@ -362,6 +364,7 @@ async def _capture_all(
                     page_image = await page.screenshot(full_page=False, timeout=20000)
                     await _save_image_with_url(context, target_url, page_image, image_path)
                     captured[0] += 1
+                    captured_paths.append(image_path)
                     log.info("Captured %s | %s", site_name, image_path.name)
                     if navigation_error:
                         log.warning("Page load warning for %s: %s", target_url, navigation_error)
@@ -401,6 +404,7 @@ async def _capture_all(
                                     context, issue_url, proof_image, proof_path,
                                 )
                                 captured[0] += 1
+                                captured_paths.append(proof_path)
                                 log.info("Captured failure proof | %s", proof_path.name)
                             else:
                                 log.info("Issue destination loaded; no failure proof needed | %s",
@@ -433,7 +437,37 @@ async def _capture_all(
 
     log.info("Screenshots complete: %d captured, %d failed (%s)",
              captured[0], failed[0], output_dir)
-    return 2 if failed[0] else 0
+    return (2 if failed[0] else 0), captured_paths
+
+
+async def capture_issue_rows(
+    rows: list[dict],
+    output_dir: Path,
+    timeout_seconds: int = 45,
+    concurrency: int = 4,
+    counts: dict[str, int] | None = None,
+) -> tuple[int, list[Path]]:
+    counts = counts if counts is not None else {}
+    jobs = []
+    for row in rows:
+        issue_url = (row.get("URL") or "").strip()
+        if not _http_url(issue_url):
+            log.warning("Skipping issue with invalid URL: %s", issue_url)
+            continue
+
+        site_name = (row.get("Site Name") or "").strip() or "site"
+        site_slug = _site_filename(site_name)
+        counts[site_slug] = counts.get(site_slug, 0) + 1
+        image_path = output_dir / f"{site_slug}_issue{counts[site_slug]}.png"
+        found_on = (row.get("Found On") or "").strip()
+        target_url = found_on if _http_url(found_on) else issue_url
+        proof_path = _proof_image_path(image_path) if target_url != issue_url else None
+        jobs.append((target_url, issue_url, image_path, proof_path, site_name))
+
+    if not jobs:
+        return 0, []
+
+    return await _capture_all(jobs, timeout_seconds, concurrency, output_dir)
 
 
 async def main(args: argparse.Namespace) -> int:
@@ -533,16 +567,20 @@ async def main(args: argparse.Namespace) -> int:
             )
             return 2
 
-    capture_status = await _capture_all(jobs, args.timeout, args.concurrency, output_dir)
+    capture_status, captured_paths = await _capture_all(
+        jobs, args.timeout, args.concurrency, output_dir,
+    )
     if capture_status:
         return capture_status
 
     image_paths = []
+    captured_path_set = set(captured_paths)
     for job, report_row in zip(jobs, report_rows):
         image_path, proof_path = job[2], job[3]
-        image_paths.append(image_path)
+        if image_path in captured_path_set:
+            image_paths.append(image_path)
         screenshot_names = [image_path.name]
-        if proof_path is not None and proof_path.exists():
+        if proof_path is not None and proof_path in captured_path_set:
             image_paths.append(proof_path)
             screenshot_names.append(proof_path.name)
         report_row["Screenshot"] = ", ".join(screenshot_names)
