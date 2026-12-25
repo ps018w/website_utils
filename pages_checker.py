@@ -235,6 +235,7 @@ def summarize(items, results, sites, skipped_sm, state_prev):
             bullets.insert(0, f"SSL certificate problem ({reason}): {n} URL{'s' if n != 1 else ''} of this site open only "
                               f"with the SSL check bypassed - the website's certificate must be fixed "
                               f"(every URL is listed in the attached CSV)")
+        bullets = [f"{n} - {b}" for n, b in enumerate(bullets, start=1)]
         desc = f"{p['pages']} page{'s' if p['pages'] != 1 else ''} and {p['ext']} external link{'s' if p['ext'] != 1 else ''} checked"
         if skipped_sm.get(sid):
             desc += f"; {skipped_sm[sid]} unlinked sitemap page{'s' if skipped_sm[sid] != 1 else ''} skipped"
@@ -253,7 +254,7 @@ def render_email(summary, head, attach_names):
     for r in summary:
         text.append(f"{r['id']:>3}  {r['name']}  [{r['status']}]  {r['website']}")
         for b in r["bullets"][:MAX_BULLETS]:
-            text.append(f"       - {b}")
+            text.append(f"       {b}")
         if len(r["bullets"]) > MAX_BULLETS:
             text.append(f"       - ... and {len(r['bullets']) - MAX_BULLETS} more (all of them are in the attached CSV)")
         if r["bullets"]:
@@ -266,10 +267,13 @@ def render_email(summary, head, attach_names):
     rows = []
     for r in summary:
         if r["bullets"]:
-            lis = "".join(f"<li style='margin:2px 0'>{esc(b)}</li>" for b in r["bullets"][:MAX_BULLETS])
+            lis = "".join(
+                f"<li style='margin:2px 0'>{esc(re.sub(r'^\\d+\\s+-\\s+', '', b))}</li>"
+                for b in r["bullets"][:MAX_BULLETS]
+            )
             if len(r["bullets"]) > MAX_BULLETS:
                 lis += f"<li><i>... and {len(r['bullets']) - MAX_BULLETS} more (all are in the attached CSV)</i></li>"
-            issue = f"<ul style='margin:0;padding-left:18px'>{lis}</ul>"
+            issue = f"<ol style='margin:0;padding-left:18px'>{lis}</ol>"
         else:
             issue = "NO Issue"
         color = "#FFC7CE" if r["status"] == "Not OK" else "#C6EFCE"
