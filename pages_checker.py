@@ -23,7 +23,7 @@ Output (folder ./reports):
   (a run for chosen sites, --site, adds _test to the names so a full run is never overwritten)
 
 E-mail (OFF by default, same login settings as page_lister.py - config.env):
-  one table with a row per site:  # | Website Name | Website URL | Status (OK / Not OK) | Issue (bullets) | Description
+  one table with a row per site:  # | Website Name | Website URL | Status (OK / Not OK) | Issue (bullets) | Screenshot | Description
   python page_checker.py --email
   python page_checker.py --site 1 --email        # TEST with one site
 
@@ -256,6 +256,8 @@ def render_email(summary, head, attach_names):
             text.append(f"       - {b}")
         if len(r["bullets"]) > MAX_BULLETS:
             text.append(f"       - ... and {len(r['bullets']) - MAX_BULLETS} more (all of them are in the attached CSV)")
+        if r["bullets"]:
+            text.append("       Screenshot: [add link manually]")
         text.append(f"       {r['desc']}")
     text += ["", "All issues are in the attached CSV: " + ", ".join(attach_names)]
 
@@ -274,12 +276,14 @@ def render_email(summary, head, attach_names):
         rows.append(f"<tr><td style='{td}'>{esc(r['id'])}</td><td style='{td}'>{esc(r['name'])}</td>"
                     f"<td style='{td}'><a href='{esc(r['website'])}'>{esc(r['website'])}</a></td>"
                     f"<td style='{td};background:{color};font-weight:bold;text-align:center;white-space:nowrap'>{r['status']}</td>"
-                    f"<td style='{td}'>{issue}</td><td style='{td}'>{esc(r['desc'])}</td></tr>")
+                    f"<td style='{td}'>{issue}</td><td style='{td}'></td>"
+                    f"<td style='{td}'>{esc(r['desc'])}</td></tr>")
     html = ("<html><body style='font-family:Calibri,Arial,sans-serif;font-size:14px'>"
             + "".join(f"<p style='margin:2px 0'>{esc(h)}</p>" for h in head)
             + "<br><table style='border-collapse:collapse;font-size:13px'>"
               f"<tr><th style='{th}'>#</th><th style='{th}'>Website Name</th><th style='{th}'>Website URL</th>"
-              f"<th style='{th}'>Status</th><th style='{th}'>Issue</th><th style='{th}'>Description</th></tr>"
+              f"<th style='{th}'>Status</th><th style='{th}'>Issue</th><th style='{th}'>Screenshot</th>"
+              f"<th style='{th}'>Description</th></tr>"
             + "".join(rows) + "</table>"
             f"<p>All issues are in the attached CSV: <b>{esc(', '.join(attach_names))}</b></p></body></html>")
     return "\n".join(text), html
