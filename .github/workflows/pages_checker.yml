@@ -93,7 +93,7 @@ jobs:
             exit 1
           fi
           echo "Capturing screenshots from $ISSUE_FILE"
-          python image_checker.py --issue-screenshots --issues-input "$ISSUE_FILE"
+          python website_checker.py --issue-screenshots --issues-input "$ISSUE_FILE"
 
       - name: Upload issue screenshots
         uses: actions/upload-artifact@v4

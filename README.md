@@ -4,7 +4,7 @@ After running `pages_checker.py`, capture desktop screenshots for each reported
 issue with:
 
 ```powershell
-python image_checker.py --issue-screenshots
+python website_checker.py --issue-screenshots
 ```
 
 Screenshots are saved in `reports/issue_screenshots/` as
@@ -69,3 +69,72 @@ the workflow defaults to `check_issues_2026-12-25.csv`. You can optionally
 select an inclusive row range and disable email. The screenshots and ZIP are
 uploaded as a workflow artifact. Sending email requires the repository secrets
 `EMAIL_USER` and `EMAIL_APP_PASSWORD`.
+
+## Desktop page baselines
+
+Create or update an approved desktop baseline for all pages:
+
+```powershell
+python website_checker.py --baseline approve
+```
+
+Create or update a baseline for one site:
+
+```powershell
+python website_checker.py --site 1 --baseline approve
+```
+
+Baselines use a 1440×900 desktop viewport and are stored under
+`reports/screenshots/baselines/`. Files use the site name and page URL,
+for example `S1_Genesis_Planners__genesisplanners_com_full.png`. Long pages
+also contain viewport files in a matching `_segments` folder.
+
+Issue proof screenshots are stored under `reports/screenshots/issues/YYYY-MM-DD/`
+for every mode (`compare`, `save`, and `approve`). Every detected issue gets a
+proof image named with the site, page, issue type, and issue number. The
+`Screenshot` column in `reports/broken_images_YYYY-MM-DD.csv` points to this proof.
+Proof images include the checked page URL and element URL, with a red square
+around the detected issue area when a matching page element is available.
+
+The image checker also audits:
+
+- Broken internal and external links, including HTTP 4xx/5xx responses
+- SEO titles, descriptions, canonical tags, robots directives, H1 structure,
+  Open Graph metadata, and `/sitemap.xml`
+- Desktop and mobile horizontal overflow and clipped content
+- Placeholder text, duplicated words/IDs, missing HTML language, and duplicate H1
+  or missing H1 structure
+- Video controls, captions/subtitles, posters, playback, and broken media
+
+When `--email` is used, the image checker sends a Pages-Checker-style HTML and
+plain-text summary with the status table, issue URLs, reasons, and proof
+screenshots. The CSV and proof/diff PNG files are attached. Reusable email
+bodies are saved as `reports/check_email_body_YYYY-MM-DD.txt/.html` plus
+`reports/check_email_body_latest.txt/.html`.
+
+Compare a later run with the previous successful run:
+
+```powershell
+python website_checker.py --baseline
+python website_checker.py --baseline compare
+```
+
+Only successfully loaded pages are added to the baseline. HTTP errors, browser
+navigation failures, and redirected pages are not stored as baseline images.
+
+## Upload a screenshot to Google Drive
+
+To upload `reports/issue_screenshots/SNN Estates_issue1_proof.png`:
+
+```powershell
+python upload_to_google_drive.py --credentials credentials.json
+```
+
+Set `GOOGLE_DRIVE_FOLDER_ID` to upload into a specific Drive folder, or pass
+`--folder-id`. For OAuth desktop credentials, the first run opens a browser and
+stores the reusable token in `token.json`. For service-account credentials,
+the target Drive folder must be shared with the service account.
+
+The default credential path is `credentials.json`, and the default token path
+is `token.json`. Both are ignored by Git. Use `--dry-run` to verify the local
+file and options without uploading.

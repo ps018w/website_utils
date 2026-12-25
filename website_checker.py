@@ -1,0 +1,1942 @@
+#!/usr/bin/env python3
+"""
+Visits every unique Page URL from an all_pages report CSV, loads the page in a real
+browser (Playwright/Chromium), and checks every <img> element for broken or
+not-loading images.  Takes a full-page screenshot for every page that has at
+least one broken image.
+
+Output (folder ./reports):
+  broken_images_YYYY-MM-DD.csv   — one row per broken image found
+  screenshots/                   — PNG for each page that had broken images
+  screenshots/issues/            — proof PNG for every detected issue
+
+Usage:
+    python website_checker.py
+    python website_checker.py --input reports/all_pages_2026-12-21.csv
+    python website_checker.py --issue-screenshots  # screenshot each issue from pages_checker.py
+    python website_checker.py --issue-screenshots --issues-input reports/check_issues_latest.csv
+    python website_checker.py --site 1 2
+    python website_checker.py --concurrency 4
+    python website_checker.py --only-problems          # skip clean pages in CSV
+    python website_checker.py --headless false         # watch the browser (debug)
+    python website_checker.py --email                  # send results by e-mail when done
+    python website_checker.py --email --email-to a@b.com,c@d.com
+    python website_checker.py --test-email             # check e-mail credentials only, no crawling
+
+E-mail needs two environment variables:
+  EMAIL_USER          the Gmail address that sends the mail
+  EMAIL_APP_PASSWORD  a Gmail App password (NOT the normal password)
+                      Create one at https://myaccount.google.com/apppasswords
+
+Exit codes:  0 = success, 1 = broken images found, 2 = fatal error
+"""
+
+import argparse
+import asyncio
+import csv
+import html as html_lib
+import logging
+import os
+import re
+import smtplib
+import ssl
+import sys
+import shutil
+from datetime import datetime, timedelta
+from email.message import EmailMessage
+from pathlib import Path
+from urllib.parse import urlparse
+
+try:
+    from PIL import Image, ImageChops, ImageDraw
+    import imagehash as _imagehash
+    _HAS_PIL = True
+except ImportError:
+    _HAS_PIL = False
+
+from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Error as PwError
+
+ROOT = Path(__file__).resolve().parent
+DESKTOP_VIEWPORT_WIDTH = 1728
+DESKTOP_VIEWPORT_HEIGHT = 900
+log = logging.getLogger("imgchk")
+
+# Social / bot-blocking hosts that are external to the client's own sites.
+# URLs on these domains are skipped entirely — they block automation and are
+# not part of the client's web estate.
+SOCIAL_HOSTS: frozenset[str] = frozenset([
+    "linkedin.com", "www.linkedin.com",
+    "instagram.com", "www.instagram.com",
+    "facebook.com", "www.facebook.com", "fb.com",
+    "twitter.com", "x.com",
+    "youtube.com", "www.youtube.com", "youtu.be",
+    "wa.me", "whatsapp.com", "api.whatsapp.com",
+    "t.me", "telegram.me",
+    "maps.app.goo.gl", "goo.gl",
+    "forms.gle",
+])
+
+# ---------------------------------------------------------------------------
+# JS snippets
+# ---------------------------------------------------------------------------
+
+# Broken <img> elements — returns scrollY of the element so we can scroll to it.
+_FIND_BROKEN_IMAGES_JS = """
+() => {
+    const broken = [];
+    for (const img of document.querySelectorAll('img')) {
+        const src = img.currentSrc || img.src || img.getAttribute('src') || '';
+        if (!img.hasAttribute('src') && !img.hasAttribute('srcset') &&
+            !img.hasAttribute('data-src') && !img.hasAttribute('data-srcset')) {
+            const r = img.getBoundingClientRect();
+            broken.push({
+                src: '',
+                alt: img.alt || '',
+                id: img.id || '',
+                className: img.className || '',
+                reason: 'missing-source',
+                scrollY: Math.round(window.scrollY + r.top),
+                visible: r.width > 0 && r.height > 0,
+                issueType: 'broken-image',
+            });
+            continue;
+        }
+        if (src.startsWith('data:') && img.naturalWidth <= 1) continue;
+        const failed = img.complete && img.naturalWidth === 0;
+        const noSrc  = !src || src === window.location.href;
+        if (failed || noSrc) {
+            const r = img.getBoundingClientRect();
+            broken.push({
+                src,
+                alt:       img.alt       || '',
+                id:        img.id        || '',
+                className: img.className || '',
+                reason:    noSrc ? 'no-src' : 'load-failed',
+                scrollY:   Math.round(window.scrollY + r.top),
+                visible:   r.width > 0 && r.height > 0,
+                issueType: 'broken-image',
+            });
+        }
+    }
+    return broken;
+}
+"""
+
+# Broken <video> elements and YouTube/Vimeo <iframe> embeds with zero size.
+_FIND_BROKEN_VIDEO_JS = """
+() => {
+    const VIDEO_HOSTS = ['youtube.com', 'youtu.be', 'vimeo.com',
+                         'dailymotion.com', 'wistia.com', 'jwplatform.com'];
+    const issues = [];
+
+    for (const v of document.querySelectorAll('video')) {
+        const src = v.currentSrc || v.src || v.getAttribute('src') ||
+                    Array.from(v.querySelectorAll('source')).map(s => s.src).find(Boolean) || '';
+        if (!src) continue;
+        const hasErr = v.error !== null;
+        const noSrc  = v.networkState === 3;   // NETWORK_NO_SOURCE
+        const empty  = v.readyState === 0;      // HAVE_NOTHING after page settled
+        if (hasErr || noSrc || empty) {
+            const r = v.getBoundingClientRect();
+            issues.push({
+                type: 'broken-video', src,
+                reason: hasErr ? ('media-error-' + (v.error?.code ?? '?'))
+                               : noSrc ? 'no-source' : 'not-loaded',
+                scrollY:  Math.round(window.scrollY + r.top),
+                visible:  r.width > 0 && r.height > 0,
+            });
+        }
+    }
+
+    for (const f of document.querySelectorAll('iframe')) {
+        const src = f.src || f.getAttribute('src') || f.getAttribute('data-src') || '';
+        if (!VIDEO_HOSTS.some(h => src.includes(h))) continue;
+        const r = f.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) {
+            issues.push({
+                type: 'broken-iframe-video', src,
+                reason: 'zero-dimensions',
+                scrollY: Math.round(window.scrollY + r.top),
+                visible: false,
+            });
+        }
+    }
+
+    return issues;
+}
+"""
+
+_PROBE_VIDEOS_JS = """
+async () => {
+    const results = [];
+    for (const [index, video] of Array.from(document.querySelectorAll('video')).entries()) {
+        const src = video.currentSrc || video.src ||
+            Array.from(video.querySelectorAll('source')).map(s => s.src).find(Boolean) || '';
+        if (!src) continue;
+        let outcome = 'not-tested';
+        let before = video.currentTime || 0;
+        try {
+            video.muted = true;
+            await Promise.race([
+                video.play(),
+                new Promise(resolve => setTimeout(resolve, 3000)),
+            ]);
+            await new Promise(resolve => setTimeout(resolve, 1800));
+            const after = video.currentTime || 0;
+            if (video.error) {
+                outcome = 'media-error-' + video.error.code;
+            } else if (video.readyState < 2) {
+                outcome = 'not-playable';
+            } else if (after <= before) {
+                outcome = 'playback-timeout';
+            } else {
+                outcome = 'playable';
+            }
+            video.pause();
+        } catch (error) {
+            outcome = 'playback-error';
+        }
+        if (outcome !== 'playable') {
+            const r = video.getBoundingClientRect();
+            results.push({
+                type: 'video-not-playable',
+                src,
+                reason: outcome,
+                scrollY: Math.round(window.scrollY + r.top),
+                visible: r.width > 0 && r.height > 0,
+            });
+        }
+    }
+    return results;
+}
+"""
+
+_PAGE_AUDIT_JS = """
+() => {
+    const issues = [];
+    const pageUrl = window.location.href;
+    const title = (document.querySelector('title')?.textContent || '').trim();
+    const descriptions = Array.from(document.querySelectorAll('meta[name="description"]'));
+    const description = descriptions.map(el => (el.content || '').trim()).find(Boolean) || '';
+    const canonicals = Array.from(document.querySelectorAll('link[rel="canonical"]'));
+    const canonical = canonicals.map(el => (el.href || '').trim()).find(Boolean) || '';
+    const robots = (document.querySelector('meta[name="robots"]')?.content || '').trim();
+    const h1s = Array.from(document.querySelectorAll('h1'));
+    const ogTitle = (document.querySelector('meta[property="og:title"]')?.content || '').trim();
+    const ogDescription = (document.querySelector('meta[property="og:description"]')?.content || '').trim();
+
+    const add = (type, src, reason, element, extra = {}) => {
+        const r = element?.getBoundingClientRect?.();
+        issues.push({
+            type, src: src || pageUrl, reason,
+            scrollY: r ? Math.round(window.scrollY + r.top) : 0,
+            visible: r ? r.width > 0 && r.height > 0 : true,
+            alt: '', id: element?.id || '', className: element?.className || '',
+            ...extra,
+        });
+    };
+
+    if (!title) add('seo-missing-title', pageUrl, 'missing-or-empty-title', document.body);
+    if (!description) add('seo-missing-description', pageUrl, 'missing-or-empty-meta-description', document.body);
+    if (!canonical) add('seo-missing-canonical', pageUrl, 'missing-canonical-link', document.body);
+    if (h1s.length !== 1) add('seo-h1', pageUrl, h1s.length === 0 ? 'missing-h1' : 'multiple-h1-elements',
+                              h1s[0] || document.body);
+    if (!ogTitle) add('seo-missing-og-title', pageUrl, 'missing-open-graph-title', document.body);
+    if (!ogDescription) add('seo-missing-og-description', pageUrl, 'missing-open-graph-description', document.body);
+    if (!robots) add('seo-missing-robots', pageUrl, 'robots-meta-not-defined', document.body);
+
+    const htmlLang = (document.documentElement.lang || '').trim();
+    if (!htmlLang) add('content-missing-language', pageUrl, 'html-lang-attribute-missing', document.documentElement);
+
+    const pageText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
+    const duplicateWord = pageText.match(/\\b([A-Za-z]{2,})\\s+\\1\\b/i);
+    if (duplicateWord) {
+        add('content-duplicate-word', pageUrl,
+            'duplicate-word-found: ' + duplicateWord[0], document.body);
+    }
+
+    const placeholders = [
+        'lorem ipsum', 'lorem-ipsum', 'coming soon', 'coming-soon',
+        'todo', 'tbd', 'to be added', 'placeholder', 'sample text',
+    ];
+    for (const marker of placeholders) {
+        if (pageText.toLowerCase().includes(marker)) {
+            add('content-placeholder', pageUrl, 'placeholder-text-found: ' + marker, document.body);
+            break;
+        }
+    }
+
+    const viewportWidth = document.documentElement.clientWidth;
+    const documentWidth = document.documentElement.scrollWidth;
+    if (documentWidth > viewportWidth + 1) {
+        add('responsive-horizontal-overflow', pageUrl,
+            `horizontal-overflow ${documentWidth}px>${viewportWidth}px`, document.documentElement);
+    }
+    const clipped = Array.from(document.querySelectorAll('body *')).filter(el => {
+        const r = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && style.overflow !== 'visible' &&
+               (el.scrollWidth > el.clientWidth + 2 || el.scrollHeight > el.clientHeight + 2);
+    }).slice(0, 10);
+    for (const element of clipped) {
+        add('responsive-clipped-content', pageUrl, 'possible-clipped-content', element);
+    }
+
+    const duplicateIds = new Map();
+    for (const element of document.querySelectorAll('[id]')) {
+        const id = element.id;
+        duplicateIds.set(id, (duplicateIds.get(id) || 0) + 1);
+    }
+    for (const [id, count] of duplicateIds) {
+        if (count > 1) {
+            const element = document.getElementById(id);
+            add('content-duplicate-id', '#' + id, `duplicate-id-count:${count}`, element);
+        }
+    }
+
+    for (const [index, video] of Array.from(document.querySelectorAll('video')).entries()) {
+        const r = video.getBoundingClientRect();
+        const src = video.currentSrc || video.src ||
+            Array.from(video.querySelectorAll('source')).map(s => s.src).find(Boolean) || '';
+        if (!video.hasAttribute('controls')) {
+            add('video-missing-controls', src, 'video-controls-attribute-missing', video);
+        }
+        if (!video.querySelector('track[kind="captions"], track[kind="subtitles"]')) {
+            add('video-missing-captions', src, 'captions-or-subtitles-track-missing', video);
+        }
+        if (!video.hasAttribute('poster') && r.width > 0 && r.height > 0) {
+            add('video-missing-poster', src, 'video-poster-missing', video);
+        }
+    }
+
+    const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 100).map((a, index) => ({
+        href: a.href,
+        raw: a.getAttribute('href') || '',
+        text: (a.textContent || '').trim().slice(0, 120),
+        scrollY: Math.round(window.scrollY + a.getBoundingClientRect().top),
+        visible: a.getBoundingClientRect().width > 0 && a.getBoundingClientRect().height > 0,
+    })).filter(link => link.href && !link.raw.startsWith('#') &&
+                      !link.raw.toLowerCase().startsWith('mailto:') &&
+                      !link.raw.toLowerCase().startsWith('tel:') &&
+                      !link.raw.toLowerCase().startsWith('javascript:'));
+
+    return {issues, links};
+}
+"""
+
+FIELDNAMES = [
+    "Date", "Site #", "Site Name", "Page URL", "Issue Type",
+    "Element Src", "Alt", "ID", "Class", "Reason",
+    "Screenshot", "Baseline Screenshot", "Diff Screenshot",
+    "Page Error", "Visual Change", "Viewport",
+]
+
+# Visual diff tuning
+_HASH_THRESHOLD = 8    # phash distance 0–64; ≤ this = "looks the same"
+_MIN_DIFF_AREA  = 300  # ignore changed bounding boxes smaller than this px²
+
+
+def safe_filename(url: str, max_len: int = 120) -> str:
+    slug = url.replace("https://", "").replace("http://", "")
+    for ch in r'/\:*?"<>|':
+        slug = slug.replace(ch, "_")
+    return slug[:max_len]
+
+
+def baseline_slug(row: dict, url: str) -> str:
+    site_number = str(row.get("Site #", "")).strip()
+    site_name = str(row.get("Site Name", "")).strip()
+    site_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", site_name).strip("_")[:60] or "site"
+    page_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", safe_filename(url, max_len=90)).strip("_")
+    prefix = f"S{site_number}_{site_slug}" if site_number else site_slug or "site"
+    return f"{prefix}__{page_slug}"
+
+
+def baseline_site_prefix(row: dict) -> str:
+    site_number = str(row.get("Site #", "")).strip()
+    site_name = str(row.get("Site Name", "")).strip()
+    site_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", site_name).strip("_")[:60] or "site"
+    return f"S{site_number}_{site_slug}" if site_number else site_slug or "site"
+
+
+def merge_baseline_for_rows(source: Path, destination: Path, rows: list[dict]) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    prefixes = {baseline_site_prefix(row) for row in rows}
+
+    for entry in list(destination.iterdir()):
+        if any(entry.name.startswith(prefix) for prefix in prefixes):
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+
+    if not source.exists():
+        return
+
+    for entry in source.iterdir():
+        target = destination / entry.name
+        if entry.is_dir():
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(entry, target)
+        elif entry.is_file():
+            shutil.copy2(entry, target)
+
+
+def load_parent_domains(sites_csv: Path) -> set[str]:
+    """Return every netloc from sites.csv, with and without 'www.' prefix."""
+    domains: set[str] = set()
+    if not sites_csv.exists():
+        log.warning("sites.csv not found at %s — all URLs will be checked", sites_csv)
+        return domains
+    with open(sites_csv, newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            url = row.get("Website URL", "").strip()
+            if not url:
+                continue
+            netloc = urlparse(url).netloc.lower()
+            domains.add(netloc)
+            if netloc.startswith("www."):
+                domains.add(netloc[4:])
+            else:
+                domains.add("www." + netloc)
+    return domains
+
+
+def is_parent_domain(url: str, parent_domains: set[str]) -> bool:
+    """True if the URL belongs to one of the client's own sites."""
+    if not parent_domains:
+        return True  # no filter: treat everything as parent
+    return urlparse(url).netloc.lower() in parent_domains
+
+
+def _annotate_visual_proof(source: str, destination: Path, page_url: str) -> None:
+    """Add page URL and a red issue-area border to a visual-diff proof."""
+    if not _HAS_PIL:
+        shutil.copy2(source, destination)
+        return
+    try:
+        image = Image.open(source).convert("RGB")
+        draw = ImageDraw.Draw(image)
+        label = f"PAGE: {page_url} | ISSUE: visual-change"
+        x1, y1 = 12, 12
+        text_width = max(200, min(image.width - 24, len(label) * 7))
+        box_height = 38
+        draw.rectangle((x1, y1, x1 + text_width, y1 + box_height),
+                       fill=(255, 255, 255), outline=(17, 17, 17), width=3)
+        draw.text((x1 + 8, y1 + 9), label[:text_width // 7], fill=(17, 17, 17))
+        border = 6
+        draw.rectangle((border, border, image.width - border - 1,
+                        image.height - border - 1),
+                       outline=(255, 26, 26), width=border)
+        image.save(destination)
+    except Exception as exc:
+        log.debug("Visual proof annotation failed: %s", exc)
+        shutil.copy2(source, destination)
+
+
+async def _screenshot_at(page: Page, scroll_y: int, url: str,
+                          screenshots_dir: Path, suffix: str) -> str:
+    """Scroll to scroll_y, then take a viewport screenshot of that area."""
+    ss_name = safe_filename(url) + f"_{suffix}.png"
+    ss_path = str(screenshots_dir / ss_name)
+    target = max(0, scroll_y - 220)  # put element ~220 px from top
+    await page.evaluate(f"window.scrollTo(0, {target})")
+    await page.wait_for_timeout(350)
+    await page.screenshot(path=ss_path, full_page=False, timeout=15000)
+    return ss_path
+
+
+async def _issue_screenshot_at(
+    page: Page,
+    scroll_y: int,
+    row: dict,
+    url: str,
+    issue_dir: Path,
+    issue_type: str,
+    issue_number: int,
+    issue_src: str = "",
+) -> str:
+    """Capture and retain a proof screenshot for a detected issue."""
+    issue_dir.mkdir(parents=True, exist_ok=True)
+    slug = baseline_slug(row, url)
+    ss_name = f"{slug}__{issue_type}_{issue_number}_proof.png"
+    ss_path = str(issue_dir / ss_name)
+    target = max(0, scroll_y - 220)
+    await page.evaluate(f"window.scrollTo(0, {target})")
+    await page.wait_for_timeout(350)
+    await page.evaluate(
+        """
+        ({url, issueType, issueSrc, issueNumber}) => {
+            document.querySelectorAll('[data-proof-banner="1"]').forEach(el => el.remove());
+            document.querySelectorAll('[data-proof-highlight="1"]').forEach(el => {
+                el.style.outline = el.dataset.proofOriginalOutline || '';
+                el.style.outlineOffset = el.dataset.proofOriginalOffset || '';
+                delete el.dataset.proofOriginalOutline;
+                delete el.dataset.proofOriginalOffset;
+                delete el.dataset.proofHighlight;
+            });
+
+            let candidates = [];
+            if (issueType.includes('image')) {
+                candidates = Array.from(document.querySelectorAll('img'));
+            } else if (issueType.includes('video') || issueType.includes('iframe')) {
+                candidates = Array.from(document.querySelectorAll('video, iframe'));
+            }
+            if (issueSrc) {
+                const matching = candidates.filter(el => {
+                    const elSrc = el.currentSrc || el.src || el.getAttribute('src') || '';
+                    return elSrc === issueSrc || elSrc.includes(issueSrc) || issueSrc.includes(elSrc);
+                });
+                if (matching.length) candidates = matching;
+            }
+            const target = candidates[issueNumber - 1] || candidates[0];
+            if (target) {
+                const rect = target.getBoundingClientRect();
+                if (rect.width > 0 && rect.height > 0) {
+                    target.dataset.proofOriginalOutline = target.style.outline;
+                    target.dataset.proofOriginalOffset = target.style.outlineOffset;
+                    target.dataset.proofHighlight = '1';
+                    target.style.outline = '6px solid #ff1a1a';
+                    target.style.outlineOffset = '3px';
+                }
+            }
+
+            const banner = document.createElement('div');
+            banner.dataset.proofBanner = '1';
+            banner.style.cssText =
+                'position:fixed!important;z-index:2147483647!important;left:12px!important;' +
+                'top:12px!important;max-width:calc(100vw - 24px)!important;' +
+                'background:rgba(255,255,255,.96)!important;color:#111!important;' +
+                'border:3px solid #111!important;border-radius:6px!important;' +
+                'padding:8px 10px!important;font:700 13px Arial,sans-serif!important;' +
+                'line-height:18px!important;white-space:normal!important;' +
+                'box-shadow:0 2px 8px rgba(0,0,0,.35)!important;';
+            const pageText = 'PAGE: ' + url;
+            const issueText = issueSrc ? 'ELEMENT/URL: ' + issueSrc : 'ISSUE: ' + issueType;
+            banner.textContent = pageText + ' | ' + issueText;
+            document.body.appendChild(banner);
+        }
+        """,
+        {"url": url, "issueType": issue_type, "issueSrc": issue_src,
+         "issueNumber": issue_number},
+    )
+    await page.screenshot(path=ss_path, full_page=False, timeout=15000)
+    await page.evaluate(
+        """
+        () => {
+            document.querySelectorAll('[data-proof-banner="1"]').forEach(el => el.remove());
+            document.querySelectorAll('[data-proof-highlight="1"]').forEach(el => {
+                el.style.outline = el.dataset.proofOriginalOutline || '';
+                el.style.outlineOffset = el.dataset.proofOriginalOffset || '';
+                delete el.dataset.proofOriginalOutline;
+                delete el.dataset.proofOriginalOffset;
+                delete el.dataset.proofHighlight;
+            });
+        }
+        """
+    )
+    return ss_path
+
+
+async def check_page(
+    page: Page,
+    url: str,
+    screenshots_dir: Path,
+    timeout_ms: int,
+    issue_dir: Path | None = None,
+    row: dict | None = None,
+) -> tuple[list[dict], str]:
+    """
+    Navigate to *url*, check for broken images, broken videos, and unexpected
+    redirects.  Returns (issues, page_error).
+
+    Each issue dict has: type, src, alt, id, className, reason, screenshot.
+    """
+    page_error = ""
+    issues: list[dict] = []
+    console_errors: list[str] = []
+    request_failures: list[tuple[str, str]] = []
+
+    def on_console(message):
+        if message.type == "error":
+            text = message.text.strip()
+            if text and text not in console_errors:
+                console_errors.append(text[:300])
+
+    def on_request_failed(request):
+        failure = request.failure
+        request_failures.append((
+            request.url,
+            str(failure)[:200] if failure else "request-failed",
+        ))
+
+    page.on("console", on_console)
+    page.on("requestfailed", on_request_failed)
+
+    try:
+        resp = await page.goto(url, wait_until="networkidle", timeout=timeout_ms)
+        if resp is not None and resp.status >= 400:
+            page_error = f"HTTP {resp.status}"
+            if issue_dir is not None and row is not None:
+                await _issue_screenshot_at(
+                    page, 0, row, url, issue_dir, "page-error", 1, url,
+                )
+            return issues, page_error
+
+        # -- redirect check: did we land on an external / social site? -----------
+        final_url = page.url
+        final_host = urlparse(final_url).netloc.lower()
+        orig_host  = urlparse(url).netloc.lower()
+        if final_host != orig_host:
+            status = resp.status if resp else 0
+            is_social = final_host in SOCIAL_HOSTS or final_host.lstrip("www.") in SOCIAL_HOSTS
+            if is_social or status >= 400:
+                reason = "social-site" if is_social else f"HTTP-{status}"
+                proof = ""
+                if issue_dir is not None and row is not None:
+                    proof = await _issue_screenshot_at(
+                        page, 0, row, url, issue_dir, "redirect-external", 1, final_url,
+                    )
+                issues.append({
+                    "type":    "redirect-external",
+                    "src":     final_url,
+                    "alt":     "", "id": "", "className": "",
+                    "reason":  f"redirected-to-{reason}",
+                    "scrollY": 0, "visible": True,
+                    "screenshot": proof,
+                })
+                return issues, page_error  # no point checking images on wrong site
+
+        # -- wait for lazy content -----------------------------------------------
+        try:
+            await page.wait_for_load_state("networkidle", timeout=5000)
+        except Exception:
+            pass
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        await page.wait_for_timeout(1500)
+        await page.evaluate("window.scrollTo(0, 0)")
+        await page.wait_for_timeout(300)
+
+        # -- SEO, content, responsive, and video metadata audits ----------------
+        desktop_audit = await page.evaluate(_PAGE_AUDIT_JS)
+        for i, audit_issue in enumerate(desktop_audit["issues"], start=1):
+            ss = ""
+            if issue_dir is not None and row is not None:
+                ss = await _issue_screenshot_at(
+                    page, audit_issue["scrollY"], row, url, issue_dir,
+                    audit_issue["type"], i, audit_issue["src"],
+                )
+            else:
+                ss = await _screenshot_at(
+                    page, audit_issue["scrollY"], url, screenshots_dir,
+                    f"audit{i}",
+                )
+            issues.append({
+                "type": audit_issue["type"],
+                "src": audit_issue["src"],
+                "alt": audit_issue["alt"],
+                "id": audit_issue["id"],
+                "className": audit_issue["className"],
+                "reason": audit_issue["reason"],
+                "scrollY": audit_issue["scrollY"],
+                "visible": audit_issue["visible"],
+                "screenshot": ss,
+            })
+
+        # Recheck horizontal overflow and clipped text at a mobile viewport.
+        await page.set_viewport_size({"width": 390, "height": 844})
+        await page.wait_for_timeout(300)
+        mobile_audit = await page.evaluate(_PAGE_AUDIT_JS)
+        mobile_issues = [
+            item for item in mobile_audit["issues"]
+            if item["type"] in ("responsive-horizontal-overflow", "responsive-clipped-content")
+        ]
+        for i, audit_issue in enumerate(mobile_issues, start=1):
+            ss = ""
+            if issue_dir is not None and row is not None:
+                ss = await _issue_screenshot_at(
+                    page, audit_issue["scrollY"], row, url, issue_dir,
+                    "mobile-" + audit_issue["type"], i, audit_issue["src"],
+                )
+            else:
+                ss = await _screenshot_at(
+                    page, audit_issue["scrollY"], url, screenshots_dir,
+                    f"mobile{i}",
+                )
+            issues.append({
+                "type": "mobile-" + audit_issue["type"],
+                "src": audit_issue["src"],
+                "alt": "", "id": audit_issue["id"],
+                "className": audit_issue["className"],
+                "reason": audit_issue["reason"],
+                "scrollY": audit_issue["scrollY"],
+                "visible": audit_issue["visible"],
+                "screenshot": ss,
+            })
+        await page.set_viewport_size({"width": DESKTOP_VIEWPORT_WIDTH,
+                                      "height": DESKTOP_VIEWPORT_HEIGHT})
+        await page.wait_for_timeout(300)
+
+        # Check a small set of unique page links for HTTP failures and empty targets.
+        checked_links: set[str] = set()
+        for i, link in enumerate(desktop_audit["links"], start=1):
+            target = link["href"].strip()
+            if not target or target in checked_links:
+                continue
+            checked_links.add(target)
+            if len(checked_links) > 40:
+                break
+            try:
+                response = await page.context.request.get(
+                    target, timeout=timeout_ms,
+                )
+                status = response.status
+                if status >= 400:
+                    ss = ""
+                    if issue_dir is not None and row is not None:
+                        ss = await _issue_screenshot_at(
+                            page, link["scrollY"], row, url, issue_dir,
+                            "broken-link", i, target,
+                        )
+                    else:
+                        ss = await _screenshot_at(
+                            page, link["scrollY"], url, screenshots_dir, f"link{i}",
+                        )
+                    issues.append({
+                        "type": "broken-link",
+                        "src": target,
+                        "alt": link["text"],
+                        "id": "", "className": "",
+                        "reason": f"HTTP {status}",
+                        "scrollY": link["scrollY"],
+                        "visible": link["visible"],
+                        "screenshot": ss,
+                    })
+            except Exception as exc:
+                ss = ""
+                if issue_dir is not None and row is not None:
+                    ss = await _issue_screenshot_at(
+                        page, link["scrollY"], row, url, issue_dir,
+                        "broken-link", i, target,
+                    )
+                issues.append({
+                    "type": "broken-link",
+                    "src": target,
+                    "alt": link["text"],
+                    "id": "", "className": "",
+                    "reason": f"request-failed: {type(exc).__name__}",
+                    "scrollY": link["scrollY"],
+                    "visible": link["visible"],
+                    "screenshot": ss,
+                })
+
+        # Sitemap: report a missing sitemap only on the site's root page.
+        parsed = urlparse(url)
+        if parsed.path in ("", "/"):
+            sitemap_url = f"{parsed.scheme}://{parsed.netloc}/sitemap.xml"
+            try:
+                sitemap_response = await page.context.request.get(
+                    sitemap_url, timeout=timeout_ms,
+                )
+                if sitemap_response.status >= 400:
+                    issues.append({
+                        "type": "seo-missing-sitemap",
+                        "src": sitemap_url,
+                        "alt": "", "id": "", "className": "",
+                        "reason": f"sitemap-not-found HTTP {sitemap_response.status}",
+                        "scrollY": 0, "visible": True, "screenshot": "",
+                    })
+            except Exception as exc:
+                issues.append({
+                    "type": "seo-missing-sitemap",
+                    "src": sitemap_url,
+                    "alt": "", "id": "", "className": "",
+                    "reason": f"sitemap-request-failed: {type(exc).__name__}",
+                    "scrollY": 0, "visible": True, "screenshot": "",
+                })
+
+        # -- broken images -------------------------------------------------------
+        broken_imgs = await page.evaluate(_FIND_BROKEN_IMAGES_JS)
+        for i, img in enumerate(broken_imgs):
+            ss = ""
+            if issue_dir is not None and row is not None:
+                ss = await _issue_screenshot_at(
+                    page, img["scrollY"], row, url, issue_dir, "broken-image", i + 1,
+                    img["src"],
+                )
+            else:
+                ss = await _screenshot_at(page, img["scrollY"], url,
+                                          screenshots_dir, f"img{i}")
+            issues.append({
+                "type":      "broken-image",
+                "src":       img["src"],
+                "alt":       img["alt"],
+                "id":        img["id"],
+                "className": img["className"],
+                "reason":    img["reason"],
+                "scrollY":   img["scrollY"],
+                "visible":   img["visible"],
+                "screenshot": ss,
+            })
+
+        # -- broken videos / iframes ---------------------------------------------
+        broken_vids = await page.evaluate(_FIND_BROKEN_VIDEO_JS)
+        for i, vid in enumerate(broken_vids):
+            ss = ""
+            if issue_dir is not None and row is not None:
+                ss = await _issue_screenshot_at(
+                    page, vid["scrollY"], row, url, issue_dir, vid["type"], i + 1,
+                    vid["src"],
+                )
+            else:
+                ss = await _screenshot_at(page, vid["scrollY"], url,
+                                          screenshots_dir, f"vid{i}")
+            issues.append({
+                "type":      vid["type"],
+                "src":       vid["src"],
+                "alt":       "", "id": "", "className": "",
+                "reason":    vid["reason"],
+                "scrollY":   vid["scrollY"],
+                "visible":   vid["visible"],
+                "screenshot": ss,
+            })
+
+        # -- native video playback probe ----------------------------------------
+        video_probe = await page.evaluate(_PROBE_VIDEOS_JS)
+        for i, vid in enumerate(video_probe):
+            ss = ""
+            if issue_dir is not None and row is not None:
+                ss = await _issue_screenshot_at(
+                    page, vid["scrollY"], row, url, issue_dir, "video-not-playable", i + 1,
+                    vid["src"],
+                )
+            else:
+                ss = await _screenshot_at(page, vid["scrollY"], url,
+                                          screenshots_dir, f"play{i}")
+            issues.append({
+                "type": "video-not-playable",
+                "src": vid["src"],
+                "alt": "", "id": "", "className": "",
+                "reason": vid["reason"],
+                "scrollY": vid["scrollY"],
+                "visible": vid["visible"],
+                "screenshot": ss,
+            })
+
+        for i, text in enumerate(console_errors[:10], start=1):
+            proof = ""
+            if issue_dir is not None and row is not None:
+                proof = await _issue_screenshot_at(
+                    page, 0, row, url, issue_dir, "console-error", i, final_url,
+                )
+            issues.append({
+                "type": "console-error",
+                "src": final_url,
+                "alt": "", "id": "", "className": "",
+                "reason": text,
+                "scrollY": 0,
+                "visible": True,
+                "screenshot": proof,
+            })
+
+        for i, (failed_url, reason) in enumerate(request_failures[:20], start=1):
+            proof = ""
+            if issue_dir is not None and row is not None:
+                proof = await _issue_screenshot_at(
+                    page, 0, row, url, issue_dir, "request-failed", i, failed_url,
+                )
+            issues.append({
+                "type": "request-failed",
+                "src": failed_url,
+                "alt": "", "id": "", "className": "",
+                "reason": reason,
+                "scrollY": 0,
+                "visible": True,
+                "screenshot": proof,
+            })
+
+    except PwError as exc:
+        page_error = str(exc).splitlines()[0][:200]
+    except Exception as exc:
+        page_error = f"{type(exc).__name__}: {str(exc)[:150]}"
+
+    return issues, page_error
+
+
+async def worker(
+    sem: asyncio.Semaphore,
+    context: BrowserContext,
+    row: dict,
+    screenshots_dir: Path,
+    timeout_ms: int,
+    done_counter: list,
+    total: int,
+    parent_domains: set[str],
+    baseline_today: Path | None = None,
+    baseline_yest: Path | None = None,
+    diff_dir: Path | None = None,
+    issue_dir: Path | None = None,
+) -> list[dict]:
+    url = row["Page URL"]
+    netloc = urlparse(url).netloc.lower()
+
+    # Skip external/social URLs entirely — they block bots and are not ours
+    if not is_parent_domain(url, parent_domains) or netloc in SOCIAL_HOSTS:
+        done_counter[0] += 1
+        log.debug("[%d/%d] skip (external)  %s", done_counter[0], total, url)
+        return []
+
+    visual_changed, diff_ss = False, ""
+    today_png = ""
+    page_error_screenshot = ""
+
+    async with sem:
+        page = await context.new_page()
+        try:
+            issues, err = await check_page(
+                page, url, screenshots_dir, timeout_ms, issue_dir, row,
+            )
+            page_failed = bool(err) or any(
+                issue["type"] == "redirect-external" for issue in issues
+            )
+            if err and issue_dir is not None:
+                page_error_screenshot = await _issue_screenshot_at(
+                    page, 0, row, url, issue_dir, "page-error", 1, url,
+                )
+
+            # --- visual diff: baseline this page and compare with the selected baseline ----
+            if baseline_today is not None and not page_failed:
+                slug = baseline_slug(row, url)
+                today_png = str(baseline_today / f"{slug}_full.png")
+                ok = await _take_desktop_baseline(
+                    page, slug, baseline_today, today_png,
+                )
+                if ok and baseline_yest is not None and diff_dir is not None:
+                    yest_png = str(baseline_yest / f"{slug}_full.png")
+                    if Path(yest_png).exists():
+                        diff_png = str(diff_dir / f"{slug}_diff.png")
+                        visual_changed, diff_ss = _compare_baselines(
+                            today_png, yest_png, diff_png)
+                        if visual_changed and issue_dir is not None:
+                            visual_proof = issue_dir / f"{slug}__visual-change_1_proof.png"
+                            _annotate_visual_proof(diff_png, visual_proof, url)
+                            diff_ss = str(visual_proof)
+        finally:
+            await page.close()
+
+    done_counter[0] += 1
+    n = done_counter[0]
+    if err:
+        log.warning("[%d/%d] ERROR   %s — %s", n, total, url, err)
+    elif issues:
+        types = ", ".join(sorted({i["type"] for i in issues}))
+        log.info("[%d/%d] ISSUES (%d: %s)  %s", n, total, len(issues), types, url)
+    else:
+        log.info("[%d/%d] ok      %s", n, total, url)
+
+    day = datetime.now().strftime("%Y-%m-%d")
+    base = {
+        "Date": day,
+        "Site #": row.get("Site #", ""),
+        "Site Name": row.get("Site Name", ""),
+        "Page URL": url,
+    }
+    results: list[dict] = []
+
+    vc_val = ("yes" if visual_changed else "no") if (baseline_yest is not None) else ""
+
+    if issues:
+        for iss in issues:
+            results.append({**base,
+                "Issue Type":     iss["type"],
+                "Element Src":    iss["src"],
+                "Alt":            iss.get("alt", ""),
+                "ID":             iss.get("id", ""),
+                "Class":          iss.get("className", ""),
+                "Reason":         iss["reason"],
+                "Screenshot":     iss.get("screenshot", ""),
+                "Baseline Screenshot": today_png,
+                "Diff Screenshot": diff_ss,
+                "Page Error":     "",
+                "Visual Change":  vc_val,
+                "Viewport":      f"{DESKTOP_VIEWPORT_WIDTH}x{DESKTOP_VIEWPORT_HEIGHT}",
+            })
+    else:
+        results.append({**base,
+            "Issue Type":     "page-error" if err else "ok",
+            "Element Src":    "",
+            "Alt": "", "ID": "", "Class": "",
+            "Reason":         err if err else "",
+            "Screenshot":     page_error_screenshot,
+            "Baseline Screenshot": today_png,
+            "Diff Screenshot": diff_ss,
+            "Page Error":     err,
+            "Visual Change":  vc_val,
+            "Viewport":      f"{DESKTOP_VIEWPORT_WIDTH}x{DESKTOP_VIEWPORT_HEIGHT}",
+        })
+
+    return results
+
+
+async def amain(args: argparse.Namespace) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    logging.getLogger("playwright").setLevel(logging.WARNING)
+
+    if args.issue_screenshots:
+        return await _capture_issue_screenshots(
+            args.issues_input, args.timeout, args.concurrency,
+            args.headless.lower() not in ("false", "no", "0"),
+        )
+
+    # --- e-mail settings (resolved early so --test-email can exit before crawling) -
+    es = _email_settings(args) if (args.test_email or args.email) else {}
+
+    if args.test_email or args.email:
+        if not es["user"] or not es["pwd"]:
+            cfgfile = ROOT / "config.env"
+            miss = [k for k, v in (("EMAIL_USER", es["user"]), ("EMAIL_APP_PASSWORD", es["pwd"])) if not v]
+            log.error(
+                "E-mail is on but %s not set.\n"
+                "config.env %s at %s\n\n"
+                "Create/edit config.env next to website_checker.py with:\n"
+                "  EMAIL_USER=premshaw.ai@gmail.com\n"
+                "  EMAIL_APP_PASSWORD=abcdefghijklmnop\n\n"
+                "Or set them for this PowerShell session:\n"
+                "  $env:EMAIL_USER = 'premshaw.ai@gmail.com'\n"
+                "  $env:EMAIL_APP_PASSWORD = 'abcd efgh ijkl mnop'\n\n"
+                "Get a Gmail App password (not your normal password) at:\n"
+                "  https://myaccount.google.com/apppasswords",
+                " and ".join(miss),
+                "EXISTS" if cfgfile.exists() else "NOT FOUND",
+                cfgfile,
+            )
+            return 2
+        if args.test_email:
+            try:
+                _send_email(
+                    es,
+                    subject=f"Website Checker — test e-mail {datetime.now():%Y-%m-%d %H:%M}",
+                    body="Test e-mail from website_checker.py. If you can read this, credentials are working.",
+                    attachments=[],
+                )
+                log.info("Test e-mail sent to %s", ", ".join(es["to"]))
+            except Exception as exc:
+                log.error("E-mail failed: %s\n%s", exc, _email_error_hint(exc))
+                return 2
+            return 0
+
+    # --- load CSV ----------------------------------------------------------------
+    csv_path = Path(args.input)
+    if not csv_path.is_absolute():
+        csv_path = ROOT / csv_path
+    if not csv_path.exists():
+        log.error("Input file not found: %s", csv_path)
+        return 2
+
+    with open(csv_path, newline="", encoding="utf-8-sig") as f:
+        all_rows = list(csv.DictReader(f))
+
+    # Filter by site if requested
+    if args.site:
+        wanted = {str(s) for s in args.site}
+        all_rows = [r for r in all_rows if r.get("Site #", "") in wanted]
+
+    # Deduplicate: keep one representative row per unique Page URL.
+    # Normalise trailing slash so https://example.com and https://example.com/
+    # are not checked twice.
+    def _normalise(u: str) -> str:
+        p = urlparse(u)
+        path = p.path.rstrip("/") or "/"
+        return p._replace(path=path, fragment="").geturl()
+
+    seen: set[str] = set()
+    rows: list[dict] = []
+    n_sitemap_only = 0
+    for r in all_rows:
+        url = r.get("Page URL", "").strip()
+        if not url:
+            continue
+        # Skip URLs that are clearly not web pages (anchors, mailto, tel, javascript)
+        scheme = urlparse(url).scheme.lower()
+        if scheme not in ("http", "https", ""):
+            continue
+        # Skip sitemap-only pages (not linked from anywhere — not user-facing)
+        if "sitemap-only" in r.get("Status", "").lower():
+            n_sitemap_only += 1
+            continue
+        key = _normalise(url)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(r)
+
+    log.info("Loaded %d unique page URLs from %s (skipped %d sitemap-only)",
+             len(rows), csv_path.name, n_sitemap_only)
+
+    # --- parent domains (from sites.csv) -----------------------------------------
+    parent_domains = load_parent_domains(ROOT / "sites.csv")
+    n_external = sum(1 for r in rows
+                     if not is_parent_domain(r["Page URL"], parent_domains)
+                     or urlparse(r["Page URL"]).netloc.lower() in SOCIAL_HOSTS)
+    log.info("Parent domains: %d | URLs to visit: %d | skipping %d external",
+             len(parent_domains) // 2, len(rows) - n_external, n_external)
+
+    # --- output paths ------------------------------------------------------------
+    day       = datetime.now().strftime("%Y-%m-%d")
+    yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    reports_dir = ROOT / "reports"
+    reports_dir.mkdir(exist_ok=True)
+    screenshots_dir = reports_dir / "screenshots"
+    screenshots_dir.mkdir(exist_ok=True)
+    out_csv = reports_dir / f"broken_images_{day}.csv"
+    issue_dir = screenshots_dir / "issues" / day
+    if issue_dir.exists():
+        shutil.rmtree(issue_dir)
+    issue_dir.mkdir(parents=True, exist_ok=True)
+
+    # Visual-diff baseline folders
+    baselines_root   = screenshots_dir / "baselines"
+    baseline_today   = baselines_root / day
+    baseline_yest    = baselines_root / yesterday
+    baseline_latest  = baselines_root / "latest"
+    baseline_approved = baselines_root / "approved"
+    diff_dir         = reports_dir / "screenshots" / "diffs" / day
+    if baseline_today.exists():
+        shutil.rmtree(baseline_today)
+    baseline_today.mkdir(parents=True, exist_ok=True)
+    diff_dir.mkdir(parents=True, exist_ok=True)
+
+    baseline_compare = None
+    if args.baseline == "compare":
+        if baseline_latest.exists() and any(baseline_latest.iterdir()):
+            baseline_compare = baseline_latest
+            log.info("Latest previous-run desktop baseline: %s", baseline_latest)
+        elif baseline_approved.exists() and any(baseline_approved.iterdir()):
+            baseline_compare = baseline_approved
+            log.info("Approved desktop baseline: %s", baseline_approved)
+        elif baseline_yest.exists() and any(baseline_yest.iterdir()):
+            baseline_compare = baseline_yest
+            log.info("Fallback desktop baseline: %s", baseline_yest)
+        else:
+            log.info("No approved or previous desktop baseline found — visual diff will be skipped")
+    elif args.baseline == "save":
+        log.info("Baseline save mode: desktop screenshots will be saved without comparison")
+    elif args.baseline == "approve":
+        log.info("Baseline approval mode: desktop screenshots will replace the approved baseline")
+
+    # --- run Playwright ----------------------------------------------------------
+    headless = args.headless.lower() not in ("false", "no", "0")
+    timeout_ms = args.timeout * 1000
+    sem = asyncio.Semaphore(args.concurrency)
+    done_counter = [0]
+
+    all_results: list[dict] = []
+
+    async with async_playwright() as pw:
+        browser: Browser = await pw.chromium.launch(
+            headless=headless,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        context: BrowserContext = await browser.new_context(
+            viewport={
+                "width": DESKTOP_VIEWPORT_WIDTH,
+                "height": DESKTOP_VIEWPORT_HEIGHT,
+            },
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+            ignore_https_errors=True,
+        )
+
+        tasks = [
+            worker(sem, context, row, screenshots_dir, timeout_ms,
+                   done_counter, len(rows), parent_domains,
+                   baseline_today=baseline_today,
+                   baseline_yest=baseline_compare,
+                   diff_dir=diff_dir,
+                   issue_dir=issue_dir)
+            for row in rows
+        ]
+        gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        await context.close()
+        await browser.close()
+
+    for item in gathered:
+        if isinstance(item, Exception):
+            log.error("Unhandled worker exception: %s", item)
+        else:
+            all_results.extend(item)
+
+    merge_baseline_for_rows(baseline_today, baseline_latest, rows)
+    log.info("Latest desktop baseline updated: %s", baseline_latest)
+
+    if args.baseline == "approve":
+        merge_baseline_for_rows(baseline_today, baseline_approved, rows)
+        log.info("Approved desktop baseline updated: %s", baseline_approved)
+
+    # --- filter / write output ---------------------------------------------------
+    if args.only_problems:
+        write_rows = [r for r in all_results if r["Issue Type"] not in ("ok", "") or r["Page Error"]]
+    else:
+        write_rows = all_results
+
+    with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        writer.writerows(write_rows)
+
+    n_pages_broken  = len({r["Page URL"] for r in all_results if r["Issue Type"] not in ("ok", "page-error", "")})
+    n_pages_error   = len({r["Page URL"] for r in all_results if r["Page Error"]})
+    n_broken_imgs   = sum(1 for r in all_results if r["Issue Type"] == "broken-image")
+    n_broken_vids   = sum(1 for r in all_results if r["Issue Type"] in (
+        "broken-video", "broken-iframe-video", "video-not-playable",
+    ))
+    n_unplayable_vids = sum(1 for r in all_results if r["Issue Type"] == "video-not-playable")
+    n_redirects     = sum(1 for r in all_results if r["Issue Type"] == "redirect-external")
+    n_broken_links  = sum(1 for r in all_results if r["Issue Type"] == "broken-link")
+    n_seo_issues    = sum(1 for r in all_results if r["Issue Type"].startswith("seo-"))
+    n_responsive_issues = sum(1 for r in all_results if r["Issue Type"].startswith("responsive-") or r["Issue Type"].startswith("mobile-responsive-"))
+    n_content_issues = sum(1 for r in all_results if r["Issue Type"].startswith("content-"))
+    n_visual_change = len({r["Page URL"] for r in all_results if r.get("Visual Change") == "yes"})
+
+    log.info(
+        "DONE | %d pages checked | %d with issues "
+        "(%d broken images, %d broken videos, %d broken links, %d SEO, "
+        "%d responsive, %d content, %d bad redirects) | "
+        "%d visual changes vs baseline | %d page errors | report → %s",
+        len(rows) - n_external, n_pages_broken,
+        n_broken_imgs, n_broken_vids, n_broken_links, n_seo_issues,
+        n_responsive_issues, n_content_issues, n_redirects,
+        n_visual_change, n_pages_error, out_csv,
+    )
+
+    # --- send e-mail -------------------------------------------------------------
+    if args.email:
+        status_tag = "PROBLEMS FOUND" if (n_pages_broken or n_pages_error or n_visual_change) else "All OK"
+        subject = (
+            f"Website Checker — {datetime.now():%Y-%m-%d} | {status_tag} | "
+            f"{n_pages_broken} issue page(s), {n_broken_links} broken link(s), "
+            f"{n_seo_issues} SEO issue(s), {n_responsive_issues} responsive issue(s), "
+            f"{n_visual_change} visual change(s), {n_pages_error} error(s)"
+        )
+        n_visited = len(rows) - n_external
+        plain, html = _build_email_body(
+            all_results, n_visited, n_pages_broken,
+            n_broken_imgs, n_broken_vids, n_redirects, n_pages_error, n_visual_change, out_csv
+        )
+        body_paths = _save_email_body(reports_dir, day, plain, html)
+        log.info("Saved reusable e-mail body: %s", ", ".join(p.name for p in body_paths))
+
+        attachments = [out_csv]
+        seen_attachments: set[str] = set()
+        for row in all_results:
+            for key in ("Screenshot", "Diff Screenshot"):
+                proof = str(row.get(key, "")).strip()
+                if proof:
+                    resolved = Path(proof)
+                    if not resolved.is_absolute():
+                        resolved = ROOT / resolved
+                    proof_key = str(resolved)
+                    if proof_key not in seen_attachments and resolved.suffix.lower() == ".png":
+                        seen_attachments.add(proof_key)
+                        attachments.append(resolved)
+        try:
+            note = _send_email(es, subject, plain, attachments, html=html)
+            log.info("E-mail sent to %s%s", ", ".join(es["to"]),
+                     f" (note: {note})" if note else "")
+        except Exception as exc:
+            log.error("E-mail failed: %s\n%s", exc, _email_error_hint(exc))
+
+    return 1 if n_pages_broken or n_pages_error else 0
+
+
+def _find_issues_csv(input_path: str | None) -> Path | None:
+    if input_path:
+        path = Path(input_path)
+        return path if path.is_absolute() else ROOT / path
+
+    for path in (ROOT / "reports" / "check_issues_latest.csv",
+                 ROOT / "check_issues_latest.csv"):
+        if path.exists():
+            return path
+
+    dated = []
+    for folder in (ROOT / "reports", ROOT):
+        dated.extend(
+            path for path in folder.glob("check_issues_*.csv")
+            if re.fullmatch(r"check_issues_\d{4}-\d{2}-\d{2}\.csv", path.name)
+        )
+    return max(dated, key=lambda path: path.stat().st_mtime) if dated else None
+
+
+async def _capture_issue_screenshots(
+    input_path: str | None, timeout_seconds: int, concurrency: int, headless: bool,
+) -> int:
+    csv_path = _find_issues_csv(input_path)
+    if csv_path is None or not csv_path.exists():
+        log.error("No pages-checker issue CSV found. Run pages_checker.py first or use --issues-input.")
+        return 2
+
+    with open(csv_path, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        columns = set(reader.fieldnames or [])
+        rows = list(reader)
+    required = {"Site Name", "URL"}
+    if not required.issubset(columns):
+        log.error("%s is not an issues CSV (needs columns: Site Name, URL)", csv_path)
+        return 2
+    if not rows:
+        log.info("No issue rows found in %s", csv_path)
+        return 0
+
+    counters: dict[str, int] = {}
+    jobs = []
+    for row in rows:
+        issue_url = (row.get("URL") or "").strip()
+        if not issue_url:
+            log.warning("Skipping issue row without URL for site %s", row.get("Site Name", ""))
+            continue
+        site_name = (row.get("Site Name") or "").strip() or "site"
+        site_id = (row.get("Site #") or "").strip()
+        counter_key = site_id or site_name
+        counters[counter_key] = counters.get(counter_key, 0) + 1
+        site_slug = re.sub(r"[^A-Za-z0-9]+", "-", site_name).strip("-")[:80] or "site"
+        screenshot_name = f"{site_slug}_{counters[counter_key]}.png"
+        # For failed external links, capture the page containing the link, not the destination.
+        target_url = (row.get("Found On") or "").strip() or issue_url
+        jobs.append((target_url, issue_url, screenshot_name, site_name))
+
+    if not jobs:
+        log.info("No issue URLs found in %s", csv_path)
+        return 0
+
+    screenshots_dir = ROOT / "reports" / "issue_screenshots"
+    screenshots_dir.mkdir(parents=True, exist_ok=True)
+    sem = asyncio.Semaphore(concurrency)
+    completed = [0]
+    failed = [0]
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(
+            headless=headless,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        context = await browser.new_context(
+            viewport={
+                "width": DESKTOP_VIEWPORT_WIDTH,
+                "height": DESKTOP_VIEWPORT_HEIGHT,
+            },
+            device_scale_factor=1,
+            is_mobile=False,
+            ignore_https_errors=True,
+        )
+
+        async def capture(target_url: str, issue_url: str, screenshot_name: str, site_name: str):
+            async with sem:
+                page = await context.new_page()
+                screenshot_path = screenshots_dir / screenshot_name
+                navigation_error = ""
+                try:
+                    await page.goto(
+                        target_url, wait_until="domcontentloaded",
+                        timeout=timeout_seconds * 1000,
+                    )
+                except PwError as exc:
+                    navigation_error = str(exc).splitlines()[0][:200]
+
+                try:
+                    if not page.url.startswith(("http://", "https://")):
+                        raise PwError(navigation_error or "Page did not navigate to a web URL")
+                    if target_url != issue_url:
+                        await page.evaluate(
+                            """target => {
+                                const broken = new URL(target);
+                                const link = Array.from(document.querySelectorAll('a[href]')).find(a => {
+                                    try {
+                                        const href = new URL(a.href);
+                                        return href.hostname === broken.hostname &&
+                                               href.pathname === broken.pathname;
+                                    } catch (_) {
+                                        return false;
+                                    }
+                                });
+                                if (link) link.scrollIntoView({block: 'center'});
+                            }""",
+                            issue_url,
+                        )
+                    await page.wait_for_timeout(1000)
+                    await page.screenshot(
+                        path=str(screenshot_path), full_page=False, timeout=20000,
+                    )
+                    completed[0] += 1
+                    log.info("Screenshot %d/%d | %s | %s", completed[0], len(jobs),
+                             site_name, screenshot_path.name)
+                    if navigation_error:
+                        log.warning("Captured after navigation warning for %s: %s",
+                                    target_url, navigation_error)
+                except PwError as exc:
+                    failed[0] += 1
+                    log.error("Screenshot failed for %s (%s): %s",
+                              target_url, screenshot_name, str(exc).splitlines()[0][:200])
+                finally:
+                    await page.close()
+
+        try:
+            await asyncio.gather(*(capture(*job) for job in jobs))
+        finally:
+            await context.close()
+            await browser.close()
+
+    log.info("Issue screenshots: %d captured, %d failed | %s",
+             completed[0], failed[0], screenshots_dir)
+    return 2 if failed[0] else 0
+
+
+# ---------------------------------------------------------------------------
+# config.env loader  (same logic as page_lister.py)
+# ---------------------------------------------------------------------------
+
+def load_env_file(path: Path):
+    """Read KEY="value" lines from config.env into the environment.
+    Variables already set in the terminal always win."""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip().removeprefix("export ").strip()
+        val = val.strip()
+        if val[:1] in ('"', "'"):
+            end = val.find(val[0], 1)
+            val = val[1:end] if end != -1 else val[1:]
+        else:
+            val = val.split(" #")[0].strip().strip("\"'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+# ---------------------------------------------------------------------------
+# E-mail helpers  (same logic as page_lister.py)
+# ---------------------------------------------------------------------------
+
+def _email_settings(args) -> dict:
+    user = os.environ.get("EMAIL_USER", "").strip()
+    pwd  = os.environ.get("EMAIL_APP_PASSWORD", "").replace(" ", "").strip().strip("\"'")
+    to_raw = (getattr(args, "email_to", None) or os.environ.get("EMAIL_TO", "")
+              or "premshaw.ai@gmail.com,rajnandni.ai@gmail.com")
+    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+    return {
+        "user": user, "pwd": pwd,
+        "from": os.environ.get("EMAIL_FROM", user or "website-checker@localhost"),
+        "to":   [t.strip() for t in re.split(r"[;,]", to_raw) if t.strip()],
+        "host": host,
+        "custom_host": host != "smtp.gmail.com",
+        "port": int(os.environ.get("SMTP_PORT", 587)),
+        "debug": bool(getattr(args, "email_debug", False)),
+    }
+
+
+def _send_email(es: dict, subject: str, body: str, attachments: list[Path],
+                html: str | None = None) -> str:
+    """Send e-mail with CSV and PNG attachments. Returns a note when files were skipped."""
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = es["from"], ", ".join(es["to"]), subject
+    note, total, files = "", 0, []
+    for p in attachments:
+        path = Path(p)
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        total += len(data)
+        if total > 20_000_000:
+            note = f"{path.name} was NOT attached (over 20 MB limit)."
+            continue
+        files.append((path.name, data, path.suffix.lower()))
+    msg.set_content(body + (("\n\n" + note) if note else ""))
+    if html:
+        msg.add_alternative(
+            html.replace("</body>", f"<p>{html_lib.escape(note)}</p></body>") if note else html,
+            subtype="html",
+        )
+    for name, data, suffix in files:
+        if suffix == ".png":
+            cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+            msg.add_attachment(
+                data,
+                maintype="image",
+                subtype="png",
+                filename=name,
+                cid=cid,
+                disposition="inline",
+            )
+        else:
+            msg.add_attachment(data, maintype="text", subtype="csv", filename=name)
+
+    try:
+        import truststore
+        ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except Exception:
+        ctx = ssl.create_default_context()
+
+    def _only_plain(srv):
+        if "auth" in getattr(srv, "esmtp_features", {}):
+            srv.esmtp_features["auth"] = "PLAIN"
+
+    def _deliver(port: int):
+        if port == 465:
+            with smtplib.SMTP_SSL(es["host"], port, timeout=60, context=ctx) as srv:
+                if es["debug"]: srv.set_debuglevel(1)
+                if es["user"] and es["pwd"]:
+                    _only_plain(srv); srv.login(es["user"], es["pwd"])
+                srv.send_message(msg)
+        else:
+            with smtplib.SMTP(es["host"], port, timeout=60) as srv:
+                if es["debug"]: srv.set_debuglevel(1)
+                srv.ehlo()
+                if srv.has_extn("starttls"):
+                    srv.starttls(context=ctx); srv.ehlo()
+                if es["user"] and es["pwd"]:
+                    _only_plain(srv); srv.login(es["user"], es["pwd"])
+                srv.send_message(msg)
+
+    net_errs = (smtplib.SMTPServerDisconnected, smtplib.SMTPConnectError, ConnectionError, TimeoutError)
+    try:
+        _deliver(es["port"])
+    except net_errs as first:
+        if es["port"] == 587 and not es["custom_host"]:
+            log.warning("Port 587 failed (%s) — retrying on port 465 ...", first)
+            _deliver(465)
+        else:
+            raise
+    return note
+
+
+def _email_error_hint(e: Exception) -> str:
+    m, ml = str(e), str(e).lower()
+    if "534" in m or "535" in m or "badcredentials" in ml or "application-specific" in ml:
+        return ("Gmail refused the login. Use an App password, not your normal password. "
+                "Create one at https://myaccount.google.com/apppasswords")
+    if "timed out" in ml or isinstance(e, (TimeoutError, ConnectionError, OSError)):
+        return "Could not reach the mail server — check that outbound SMTP (587/465) is not blocked."
+    return "See the error above."
+
+
+def _save_email_body(out_dir: Path, day: str, text_body: str, html_body: str) -> tuple[Path, Path, Path, Path]:
+    """Save reusable plain-text and HTML email bodies like pages_checker.py."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    text_path = out_dir / f"check_email_body_{day}.txt"
+    html_path = out_dir / f"check_email_body_{day}.html"
+    latest_text = out_dir / "check_email_body_latest.txt"
+    latest_html = out_dir / "check_email_body_latest.html"
+    text_path.write_text(text_body, encoding="utf-8")
+    html_path.write_text(html_body, encoding="utf-8")
+    latest_text.write_text(text_body, encoding="utf-8")
+    latest_html.write_text(html_body, encoding="utf-8")
+    return text_path, html_path, latest_text, latest_html
+
+
+def _build_email_body(
+    all_results: list[dict],
+    n_pages: int,
+    n_broken_pages: int,
+    n_broken_imgs: int,
+    n_broken_vids: int,
+    n_redirects: int,
+    n_error_pages: int,
+    n_visual_changes: int,
+    out_csv: Path,
+) -> tuple[str, str]:
+    """Return a Pages-Checker-style plain-text and HTML summary e-mail."""
+    day = datetime.now().strftime("%Y-%m-%d")
+    def _esc(s): return html_lib.escape(str(s))
+
+    TYPE_BADGE = {
+        "broken-image":        ("#e74c3c", "Broken image"),
+        "broken-video":        ("#e67e22", "Broken video"),
+        "broken-iframe-video": ("#e67e22", "Video not loading"),
+        "video-not-playable":  ("#e67e22", "Video not playable"),
+        "redirect-external":   ("#8e44ad", "Bad redirect"),
+        "page-error":          ("#95a5a6", "Page error"),
+        "console-error":       ("#7f8c8d", "Console error"),
+        "request-failed":      ("#7f8c8d", "Request failed"),
+        "broken-link":         ("#c0392b", "Broken link"),
+        "seo-missing-title":   ("#16a085", "Missing SEO title"),
+        "seo-missing-description": ("#16a085", "Missing meta description"),
+        "seo-missing-canonical": ("#16a085", "Missing canonical"),
+        "seo-missing-robots":  ("#16a085", "Missing robots meta"),
+        "seo-h1":              ("#16a085", "H1 issue"),
+        "seo-missing-og-title": ("#16a085", "Missing OG title"),
+        "seo-missing-og-description": ("#16a085", "Missing OG description"),
+        "seo-missing-sitemap": ("#16a085", "Missing sitemap"),
+        "responsive-horizontal-overflow": ("#2980b9", "Horizontal overflow"),
+        "mobile-responsive-horizontal-overflow": ("#2980b9", "Mobile horizontal overflow"),
+        "mobile-responsive-clipped-content": ("#2980b9", "Mobile clipped content"),
+        "content-placeholder": ("#8e44ad", "Placeholder content"),
+        "content-duplicate-word": ("#8e44ad", "Duplicate word"),
+        "content-missing-language": ("#8e44ad", "Missing language"),
+        "video-missing-controls": ("#e67e22", "Video controls missing"),
+        "video-missing-captions": ("#e67e22", "Captions missing"),
+        "video-missing-poster": ("#e67e22", "Video poster missing"),
+        "visual-change":       ("#2980b9", "Visual change"),
+    }
+
+    sites: dict[str, dict] = {}
+    for r in all_results:
+        site_name = str(r.get("Site Name", "")).strip() or "Unknown site"
+        site = sites.setdefault(site_name, {
+            "name": site_name,
+            "website": "",
+            "pages": set(),
+            "issues": [],
+            "screenshots": [],
+        })
+        page_url = str(r.get("Page URL", "")).strip()
+        if page_url:
+            site["pages"].add(page_url)
+            if not site["website"]:
+                parsed_page = urlparse(page_url)
+                site["website"] = (
+                    f"{parsed_page.scheme}://{parsed_page.netloc}"
+                    if parsed_page.scheme and parsed_page.netloc
+                    else page_url
+                )
+
+        issue_type = str(r.get("Issue Type", "")).strip()
+        if r.get("Page Error"):
+            issue_type = "page-error"
+        if issue_type not in ("", "ok", "page-error") or r.get("Page Error"):
+            reason = str(r.get("Reason", "")).strip()
+            if issue_type == "visual-change":
+                issue_text = "Visual change from the selected baseline"
+            else:
+                label = TYPE_BADGE.get(issue_type, ("#555", issue_type))[1]
+                element_src = str(r.get("Element Src", "")).strip()
+                issue_text = label
+                if element_src:
+                    issue_text += f" - {element_src}"
+                if reason:
+                    issue_text += f" - {reason}"
+                if page_url:
+                    issue_text += f" (on {page_url})"
+            if issue_text not in site["issues"]:
+                site["issues"].append(issue_text)
+
+        for key in ("Screenshot", "Diff Screenshot"):
+            screenshot = str(r.get(key, "")).strip()
+            if screenshot:
+                name = Path(screenshot).name
+                if name not in site["screenshots"]:
+                    site["screenshots"].append(name)
+
+    # Include visual changes not represented as issue rows.
+    for r in all_results:
+        if r.get("Visual Change") != "yes":
+            continue
+        site_name = str(r.get("Site Name", "")).strip() or "Unknown site"
+        site = sites.setdefault(site_name, {
+            "name": site_name, "website": "", "pages": set(),
+            "issues": [], "screenshots": [],
+        })
+        page_url = str(r.get("Page URL", "")).strip()
+        if page_url:
+            site["pages"].add(page_url)
+        issue_text = f"Visual change from the selected baseline (on {page_url})"
+        if issue_text not in site["issues"]:
+            site["issues"].append(issue_text)
+        diff = str(r.get("Diff Screenshot", "")).strip()
+        if diff and Path(diff).name not in site["screenshots"]:
+            site["screenshots"].append(Path(diff).name)
+
+    site_rows = list(sites.values())
+    n_sites = len(site_rows)
+    n_not_ok = sum(bool(s["issues"]) for s in site_rows)
+    n_ok = n_sites - n_not_ok
+    n_issue_total = sum(len(s["issues"]) for s in site_rows)
+
+    lines = [
+        f"Website check finished on {datetime.now():%Y-%m-%d %H:%M}",
+        "",
+        f"Sites checked: {n_sites} | OK: {n_ok} | Not OK: {n_not_ok} | Issues in total: {n_issue_total}",
+        f"Tested: {n_pages} pages; {n_broken_pages} page(s) with issues.",
+        "",
+        "# | Website Name | Website URL | Status | Issue | Screenshot | Description",
+    ]
+    plain_rows: list[str] = []
+    html_rows: list[str] = []
+    th = "padding:6px 10px;background:#1F4E78;color:#ffffff;border:1px solid #999999;text-align:left;font-weight:bold"
+    td = "padding:6px 10px;border:1px solid #bbbbbb;vertical-align:top"
+
+    for index, site in enumerate(site_rows, start=1):
+        status = "Not OK" if site["issues"] else "OK"
+        page_count = len(site["pages"])
+        if site["issues"]:
+            issue_items = "".join(
+                f"{i}. {html_lib.escape(issue)}<br>"
+                for i, issue in enumerate(site["issues"], start=1)
+            )
+            plain_issue = "\n".join(
+                f"{i}. {issue}" for i, issue in enumerate(site["issues"], start=1)
+            )
+        else:
+            issue_items = "NO Issue"
+            plain_issue = "NO Issue"
+        screenshots = ", ".join(site["screenshots"])
+        website = site["website"] or ""
+        description = f"{page_count} page(s) checked"
+        if n_broken_imgs or n_broken_vids or n_redirects or n_visual_changes:
+            description += (
+                f"; {n_broken_imgs} broken image(s), {n_broken_vids} broken video(s), "
+                f"{n_redirects} bad redirect(s), {n_visual_changes} visual change(s)"
+            )
+
+        lines.append(
+            f"{index} | {site['name']} | {website} | {status} | "
+            f"{plain_issue.replace(chr(10), ' ')} | {screenshots} | {description}"
+        )
+        plain_rows.append(
+            f"{index:>3}  {site['name']}  [{status}]  {website}\n"
+            f"{plain_issue}\n       Screenshot: {screenshots or '[none]'}\n       {description}"
+        )
+        color = "#FFC7CE" if status == "Not OK" else "#C6EFCE"
+        screenshot_cell = html_lib.escape(screenshots) if screenshots else ""
+        html_rows.append(
+            f"<tr>"
+            f"<td style='{td};text-align:center'>{index}</td>"
+            f"<td style='{td}'>{_esc(site['name'])}</td>"
+            f"<td style='{td}'><a href='{_esc(website)}'>{_esc(website)}</a></td>"
+            f"<td style='{td};background:{color};font-weight:bold;text-align:center;white-space:nowrap'>{status}</td>"
+            f"<td style='{td}'>{issue_items}</td>"
+            f"<td style='{td}'>{_esc(screenshot_cell)}</td>"
+            f"<td style='{td}'>{_esc(description)}</td>"
+            f"</tr>"
+        )
+
+    lines += ["", f"All issues are in the attached CSV: {out_csv.name}", "", *plain_rows,
+              "", f"Full report: {out_csv}"]
+    plain = "\n".join(lines)
+    html = (
+        "<html><body style='font-family:Calibri,Arial,sans-serif;font-size:14px'>"
+        f"<p style='margin:2px 0'>Website check finished on {html_lib.escape(day)}</p>"
+        f"<p style='margin:2px 0'>Sites checked: {n_sites} | OK: {n_ok} | "
+        f"Not OK: {n_not_ok} | Issues in total: {n_issue_total}</p>"
+        f"<p style='margin:2px 0'>Tested: {n_pages} pages; {n_broken_pages} page(s) with issues.</p>"
+        "<br><table style='border-collapse:collapse;font-size:13px;width:100%'>"
+        f"<tr><th style='{th}'>#</th><th style='{th}'>Website Name</th>"
+        f"<th style='{th}'>Website URL</th><th style='{th}'>Status</th>"
+        f"<th style='{th}'>Issue</th><th style='{th}'>Screenshot</th>"
+        f"<th style='{th}'>Description</th></tr>"
+        + "".join(html_rows)
+        + "</table>"
+        f"<p>All issues are in the attached CSV: <b>{_esc(out_csv.name)}</b></p>"
+        "</body></html>"
+    )
+    return plain, html
+
+
+# ---------------------------------------------------------------------------
+
+
+async def _take_baseline(page: Page, path: str) -> bool:
+    """Take a full-page screenshot for visual-diff baseline. Returns True on success."""
+    try:
+        await page.evaluate("window.scrollTo(0, 0)")
+        await page.wait_for_timeout(300)
+        await page.screenshot(path=path, full_page=True, timeout=20000)
+        return True
+    except Exception as exc:
+        log.debug("Baseline screenshot failed for %s: %s", path, exc)
+        return False
+
+
+async def _take_desktop_baseline(
+    page: Page,
+    slug: str,
+    baseline_dir: Path,
+    full_path: str,
+) -> bool:
+    """Create a stitched full-page baseline and desktop viewport segments."""
+    if not _HAS_PIL:
+        return await _take_baseline(page, full_path)
+
+    try:
+        await page.evaluate("window.scrollTo(0, 0)")
+        await page.wait_for_timeout(300)
+
+        # Scroll once to trigger lazy-loaded images, videos, and lists.
+        for _ in range(8):
+            await page.evaluate(
+                "window.scrollBy(0, Math.max(window.innerHeight * 0.8, 600))"
+            )
+            await page.wait_for_timeout(350)
+
+        page_height = await page.evaluate(
+            "document.documentElement.scrollHeight || document.body.scrollHeight"
+        )
+        viewport = await page.evaluate(
+            "() => ({width: window.innerWidth, height: window.innerHeight})"
+        )
+        width = int(viewport["width"])
+        height = int(viewport["height"])
+        page_height = max(height, int(page_height or height))
+
+        await page.evaluate("window.scrollTo(0, 0)")
+        await page.wait_for_timeout(350)
+
+        segment_dir = baseline_dir / f"{slug}_segments"
+        segment_dir.mkdir(parents=True, exist_ok=True)
+        segment_paths: list[Path] = []
+        positions = list(range(0, page_height, height))
+
+        for index, y in enumerate(positions):
+            await page.evaluate(f"window.scrollTo(0, {y})")
+            await page.wait_for_timeout(350)
+            segment_path = segment_dir / f"segment_{index + 1:04d}.png"
+            await page.screenshot(
+                path=str(segment_path),
+                full_page=False,
+                timeout=20000,
+            )
+            segment_paths.append(segment_path)
+
+        stitched = Image.new("RGB", (width, page_height), (255, 255, 255))
+        for index, segment_path in enumerate(segment_paths):
+            with Image.open(segment_path).convert("RGB") as segment:
+                y = index * height
+                remaining = page_height - y
+                segment_height = min(segment.height, remaining)
+                stitched.paste(segment.crop((0, 0, width, segment_height)), (0, y))
+
+        stitched.save(full_path)
+        await page.evaluate("window.scrollTo(0, 0)")
+        return True
+    except Exception as exc:
+        log.debug("Desktop segment baseline failed for %s: %s", slug, exc)
+        return await _take_baseline(page, full_path)
+
+
+def _compare_baselines(today_png: str, yesterday_png: str, diff_png: str) -> tuple[bool, str]:
+    """
+    Compare today's full-page screenshot against the selected baseline.
+    Returns (changed, diff_screenshot_path).
+    diff_png is the path where the cropped changed region will be saved.
+    """
+    if not _HAS_PIL:
+        return False, ""
+    try:
+        img_now  = Image.open(today_png).convert("RGB")
+        img_prev = Image.open(yesterday_png).convert("RGB")
+
+        # Quick perceptual hash check first
+        if (_imagehash.phash(img_now) - _imagehash.phash(img_prev)) <= _HASH_THRESHOLD:
+            return False, ""
+
+        # Pad both to the same canvas size for a pixel-level diff
+        w = max(img_now.width,  img_prev.width)
+        h = max(img_now.height, img_prev.height)
+        if img_now.size != (w, h):
+            c = Image.new("RGB", (w, h), (255, 255, 255))
+            c.paste(img_now, (0, 0))
+            img_now = c
+        if img_prev.size != (w, h):
+            c = Image.new("RGB", (w, h), (255, 255, 255))
+            c.paste(img_prev, (0, 0))
+            img_prev = c
+
+        bbox = ImageChops.difference(img_now, img_prev).getbbox()
+        if bbox is None:
+            return False, ""
+
+        x1, y1, x2, y2 = bbox
+        if (x2 - x1) * (y2 - y1) < _MIN_DIFF_AREA:
+            return False, ""
+
+        # Pad the crop so there's context around the change
+        pad = 60
+        x1 = max(0, x1 - pad)
+        y1 = max(0, y1 - pad)
+        x2 = min(w, x2 + pad)
+        y2 = min(h, y2 + pad)
+        img_now.crop((x1, y1, x2, y2)).save(diff_png)
+        return True, diff_png
+    except Exception as exc:
+        log.debug("Visual diff comparison failed: %s", exc)
+        return False, ""
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Check every page URL for broken images using a real browser.",
+    )
+    # Prefer all_pages.csv (persistent canonical list) at the repo root;
+    # fall back to the newest dated reports/all_pages_*.csv.
+    if (ROOT / "all_pages.csv").exists():
+        default_input = "all_pages.csv"
+    else:
+        latest = sorted(ROOT.glob("reports/all_pages_*.csv"))
+        default_input = str(latest[-1].relative_to(ROOT)) if latest else "all_pages.csv"
+
+    p.add_argument(
+        "--input", default=default_input,
+        help=f"Path to the all_pages report CSV (default: {default_input})",
+    )
+    p.add_argument(
+        "--issue-screenshots", action="store_true",
+        help="Capture desktop screenshots for pages-checker issues instead of checking media",
+    )
+    p.add_argument(
+        "--issues-input",
+        help="Pages-checker issue CSV (default: newest check_issues CSV in reports/ or this folder)",
+    )
+    p.add_argument("--site", nargs="*", help="Only check these site numbers")
+    p.add_argument(
+        "--concurrency", type=int, default=5,
+        help="Number of browser tabs open at once (default: 5)",
+    )
+    p.add_argument(
+        "--timeout", type=int, default=30,
+        help="Per-page navigation timeout in seconds (default: 30)",
+    )
+    p.add_argument(
+        "--only-problems", action="store_true",
+        help="Write only pages with broken images or errors to the CSV",
+    )
+    p.add_argument(
+        "--headless", default="true",
+        help="Run browser headlessly — pass 'false' to watch it (default: true)",
+    )
+    p.add_argument(
+        "--baseline",
+        choices=("compare", "save", "approve"),
+        nargs="?",
+        const="compare",
+        default="compare",
+        help="Desktop baseline mode; omit value to compare (default), or choose save/approve",
+    )
+    p.add_argument(
+        "--email", action="store_true",
+        help="Send a summary e-mail with the CSV attached when the check finishes",
+    )
+    p.add_argument(
+        "--email-to", default="",
+        help="Recipient address(es), comma-separated (default: EMAIL_TO env var or EMAIL_USER)",
+    )
+    p.add_argument(
+        "--test-email", action="store_true",
+        help="Check e-mail credentials only — no crawling",
+    )
+    p.add_argument("--email-debug", action="store_true", help=argparse.SUPPRESS)
+    return p
+
+
+if __name__ == "__main__":
+    load_env_file(ROOT / "config.env")
+    sys.exit(asyncio.run(amain(build_parser().parse_args())))
