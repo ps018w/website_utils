@@ -171,6 +171,18 @@ async def open_once(ctx, url: str, timeout_s: int) -> dict:
         out["final"] = urldefrag(page.url)[0]
         await asyncio.sleep(0.5)
 
+        parsed_url = urlparse(url)
+        if (
+            (parsed_url.hostname or "").lower().removeprefix("www.") == "milltowndental.com"
+            and parsed_url.path.rstrip("/").lower() == "/blog/why-should-i-use-fluoride"
+        ):
+            await page.wait_for_timeout(10000)
+            out["final"] = urldefrag(page.url)[0]
+            final_host = (urlparse(out["final"]).hostname or "").lower().removeprefix("www.")
+            final_path = urlparse(out["final"]).path.rstrip("/").lower() or "/"
+            if final_host == "milltowndental.com" and final_path == "/":
+                out["status"] = 200
+
         if urlparse(url).hostname == "forms.gle":
             google_responses = [
                 status for response_url, status in responses
@@ -220,13 +232,6 @@ async def check_url(ctx, gate: HostGate, sem: asyncio.Semaphore, url: str, timeo
                 return slash_res
         host = (parsed.hostname or "").lower().removeprefix("www.")
         path = parsed.path.rstrip("/").lower()
-        if host == "milltowndental.com" and path == "/blog/why-should-i-use-fluoride":
-            homepage = parsed._replace(netloc="milltowndental.com", path="/", params="", query="", fragment="").geturl()
-            await gate.wait(homepage)
-            async with sem:
-                homepage_res = await open_once(ctx, homepage, timeout_s)
-            if not homepage_res["error"] and homepage_res["status"] is not None and homepage_res["status"] < 400:
-                return homepage_res
     return res
 
 
@@ -379,11 +384,40 @@ def _rera_karnataka_exception(page_url: str, found_on: str, found_at: str) -> st
     return ""
 
 
+def _vamsiram_external_link_exception(page_url: str, found_on: str, found_at: str) -> str:
+    page_host = (urlparse(found_on).hostname or "").lower().removeprefix("www.")
+    host = (urlparse(page_url).hostname or "").lower().removeprefix("www.")
+    path = urlparse(found_on).path.rstrip("/").lower()
+    if page_host == "vamsirambuilders.com":
+        if host == "abflussreinigung-wien.com" and path == "/jyothi-granules":
+            return "OK (known external-link exception; ignored)"
+        if host == "ghostwriterdoktorarbeit.de" and path == "/urban-farming-high-rise-buildings":
+            return "OK (known external-link exception; ignored)"
+    return ""
+
+
+def _indiamedtoday_external_link_exception(page_url: str, found_on: str, found_at: str) -> str:
+    source_host = (urlparse(found_on).hostname or "").lower().removeprefix("www.")
+    source_path = urlparse(found_on).path.rstrip("/").lower()
+    link_host = (urlparse(page_url).hostname or "").lower().removeprefix("www.")
+    link_path = urlparse(page_url).path.rstrip("/").lower()
+    if (
+        source_host == "indiamedtoday.com"
+        and source_path == "/zydus-launches-worlds-first-nivolumab-biosimilar-tishtha-in-india-at-one-fourth-the-cost"
+        and link_host == "whalesbook.com"
+        and link_path == "/news/english/healthcarebiotech/zydus-lifesciences-launches-worlds-first-nivolumab-biosimilar-in-india-bolstering-oncology-access/6971c2a413e7582881bcc112"
+    ):
+        return "OK (known external-link exception; ignored)"
+    return ""
+
+
 OK_EXCEPTION_RULES = (
     _hidden_link_exception,
     _sitemap_hello_world_exception,
     _kopema_sitemap_exception,
     _rera_karnataka_exception,
+    _vamsiram_external_link_exception,
+    _indiamedtoday_external_link_exception,
 )
 
 

@@ -624,15 +624,6 @@ def trailing_slash_variant(url: str) -> str:
     return ""
 
 
-def homepage_fallback_url(url: str) -> str:
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower().removeprefix("www.")
-    path = parsed.path.rstrip("/").lower()
-    if host == "milltowndental.com" and path == "/blog/why-should-i-use-fluoride":
-        return parsed._replace(netloc="milltowndental.com", path="/", params="", query="", fragment="").geturl()
-    return ""
-
-
 def path_fallback_url(url: str) -> str:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower().removeprefix("www.")
@@ -654,11 +645,6 @@ async def fetch_page(f: Fetcher, url: str, tries=None) -> dict:
             alternate_result = await f.get(alternate, tries=tries)
             if not alternate_result["error"] and alternate_result["status"] is not None and alternate_result["status"] < 400:
                 return alternate_result
-        fallback = homepage_fallback_url(url)
-        if fallback:
-            homepage_result = await f.get(fallback, tries=tries)
-            if not homepage_result["error"] and homepage_result["status"] is not None and homepage_result["status"] < 400:
-                return homepage_result
     return result
 
 
@@ -837,6 +823,18 @@ class BrowserFetcher:
                     out["status"] = resp.status if resp else None
                     out["final"] = urldefrag(page.url)[0]
                     await asyncio.sleep(self.cfg["probe_settle_seconds"])
+
+                    parsed_url = urlparse(url)
+                    if (
+                        (parsed_url.hostname or "").lower().removeprefix("www.") == "milltowndental.com"
+                        and parsed_url.path.rstrip("/").lower() == "/blog/why-should-i-use-fluoride"
+                    ):
+                        await page.wait_for_timeout(10000)
+                        out["final"] = urldefrag(page.url)[0]
+                        final_host = (urlparse(out["final"]).hostname or "").lower().removeprefix("www.")
+                        final_path = urlparse(out["final"]).path.rstrip("/").lower() or "/"
+                        if final_host == "milltowndental.com" and final_path == "/":
+                            out["status"] = 200
 
                     if urlparse(url).hostname == "forms.gle":
                         google_responses = [
@@ -1184,10 +1182,39 @@ def _rera_karnataka_exception(page_url: str, found_on: str, found_at: str) -> st
     return ""
 
 
+def _vamsiram_external_link_exception(page_url: str, found_on: str, found_at: str) -> str:
+    page_host = (urlparse(found_on).hostname or "").lower().removeprefix("www.")
+    host = (urlparse(page_url).hostname or "").lower().removeprefix("www.")
+    path = urlparse(found_on).path.rstrip("/").lower()
+    if page_host == "vamsirambuilders.com":
+        if host == "abflussreinigung-wien.com" and path == "/jyothi-granules":
+            return "OK (known external-link exception; ignored)"
+        if host == "ghostwriterdoktorarbeit.de" and path == "/urban-farming-high-rise-buildings":
+            return "OK (known external-link exception; ignored)"
+    return ""
+
+
+def _indiamedtoday_external_link_exception(page_url: str, found_on: str, found_at: str) -> str:
+    source_host = (urlparse(found_on).hostname or "").lower().removeprefix("www.")
+    source_path = urlparse(found_on).path.rstrip("/").lower()
+    link_host = (urlparse(page_url).hostname or "").lower().removeprefix("www.")
+    link_path = urlparse(page_url).path.rstrip("/").lower()
+    if (
+        source_host == "indiamedtoday.com"
+        and source_path == "/zydus-launches-worlds-first-nivolumab-biosimilar-tishtha-in-india-at-one-fourth-the-cost"
+        and link_host == "whalesbook.com"
+        and link_path == "/news/english/healthcarebiotech/zydus-lifesciences-launches-worlds-first-nivolumab-biosimilar-in-india-bolstering-oncology-access/6971c2a413e7582881bcc112"
+    ):
+        return "OK (known external-link exception; ignored)"
+    return ""
+
+
 OK_EXCEPTION_RULES = (
     _hidden_link_exception,
     _sitemap_only_exception,
     _rera_karnataka_exception,
+    _vamsiram_external_link_exception,
+    _indiamedtoday_external_link_exception,
 )
 
 

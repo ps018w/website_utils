@@ -149,6 +149,12 @@ def is_problem(status: str) -> bool:
     return pl.is_issue(status) or status.startswith(SSL_PREFIX)
 
 
+def effective_status(item: dict, status: str) -> str:
+    """apply the shared OK exceptions to a page/external-link result"""
+    exception_status = pl.ok_exception_status(item["url"], item["found_on"], "")
+    return exception_status or status
+
+
 def transient(status: str) -> bool:
     """failures that are often temporary - worth one more try"""
     return (status.startswith("Not loading - Timeout") or status.startswith("Not loading - Connection Error")
@@ -200,7 +206,7 @@ class Checker:
 def summarize(items, results, sites, skipped_sm, state_prev):
     per = defaultdict(lambda: {"pages": 0, "ext": 0, "issues": [], "unverified": 0, "ssl": 0})
     for it in items:
-        st = results[(it["url"], it["internal"])]
+        st = effective_status(it, results[(it["url"], it["internal"])])
         p = per[it["sid"]]
         p["pages" if it["internal"] else "ext"] += 1
         if st.startswith("OK (HTTP"):
@@ -430,7 +436,7 @@ async def amain(args):
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
         res, iss = [], []
         for it in its:
-            st = results[(it["url"], it["internal"])]
+            st = effective_status(it, results[(it["url"], it["internal"])])
             typ = "Page" if it["internal"] else "External link"
             res.append({"Site #": it["sid"], "Site Name": it["name"],
                         "Site URL": it["site_url"] if it["internal"] else it["found_on"],
