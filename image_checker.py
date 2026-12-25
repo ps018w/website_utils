@@ -12,6 +12,8 @@ Output (folder ./reports):
 Usage:
     python image_checker.py
     python image_checker.py --input reports/all_pages_2026-12-21.csv
+    python image_checker.py --issue-screenshots  # screenshot each issue from pages_checker.py
+    python image_checker.py --issue-screenshots --issues-input reports/check_issues_latest.csv
     python image_checker.py --site 1 2
     python image_checker.py --concurrency 4
     python image_checker.py --only-problems          # skip rows with no broken images in CSV
@@ -388,6 +390,12 @@ async def amain(args: argparse.Namespace) -> int:
     )
     logging.getLogger("playwright").setLevel(logging.WARNING)
 
+    if args.issue_screenshots:
+        return await _capture_issue_screenshots(
+            args.issues_input, args.timeout, args.concurrency,
+            args.headless.lower() not in ("false", "no", "0"),
+        )
+
     # --- e-mail settings (resolved early so --test-email can exit before crawling) -
     es = _email_settings(args) if (args.test_email or args.email) else {}
 
@@ -591,6 +599,145 @@ async def amain(args: argparse.Namespace) -> int:
             log.error("E-mail failed: %s\n%s", exc, _email_error_hint(exc))
 
     return 1 if n_pages_broken or n_pages_error else 0
+
+
+def _find_issues_csv(input_path: str | None) -> Path | None:
+    if input_path:
+        path = Path(input_path)
+        return path if path.is_absolute() else ROOT / path
+
+    for path in (ROOT / "reports" / "check_issues_latest.csv",
+                 ROOT / "check_issues_latest.csv"):
+        if path.exists():
+            return path
+
+    dated = []
+    for folder in (ROOT / "reports", ROOT):
+        dated.extend(
+            path for path in folder.glob("check_issues_*.csv")
+            if re.fullmatch(r"check_issues_\d{4}-\d{2}-\d{2}\.csv", path.name)
+        )
+    return max(dated, key=lambda path: path.stat().st_mtime) if dated else None
+
+
+async def _capture_issue_screenshots(
+    input_path: str | None, timeout_seconds: int, concurrency: int, headless: bool,
+) -> int:
+    csv_path = _find_issues_csv(input_path)
+    if csv_path is None or not csv_path.exists():
+        log.error("No pages-checker issue CSV found. Run pages_checker.py first or use --issues-input.")
+        return 2
+
+    with open(csv_path, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        columns = set(reader.fieldnames or [])
+        rows = list(reader)
+    required = {"Site Name", "URL"}
+    if not required.issubset(columns):
+        log.error("%s is not an issues CSV (needs columns: Site Name, URL)", csv_path)
+        return 2
+    if not rows:
+        log.info("No issue rows found in %s", csv_path)
+        return 0
+
+    counters: dict[str, int] = {}
+    jobs = []
+    for row in rows:
+        issue_url = (row.get("URL") or "").strip()
+        if not issue_url:
+            log.warning("Skipping issue row without URL for site %s", row.get("Site Name", ""))
+            continue
+        site_name = (row.get("Site Name") or "").strip() or "site"
+        site_id = (row.get("Site #") or "").strip()
+        counter_key = site_id or site_name
+        counters[counter_key] = counters.get(counter_key, 0) + 1
+        site_slug = re.sub(r"[^A-Za-z0-9]+", "-", site_name).strip("-")[:80] or "site"
+        screenshot_name = f"{site_slug}_{counters[counter_key]}.png"
+        # For failed external links, capture the page containing the link, not the destination.
+        target_url = (row.get("Found On") or "").strip() or issue_url
+        jobs.append((target_url, issue_url, screenshot_name, site_name))
+
+    if not jobs:
+        log.info("No issue URLs found in %s", csv_path)
+        return 0
+
+    screenshots_dir = ROOT / "reports" / "issue_screenshots"
+    screenshots_dir.mkdir(parents=True, exist_ok=True)
+    sem = asyncio.Semaphore(concurrency)
+    completed = [0]
+    failed = [0]
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(
+            headless=headless,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        context = await browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            device_scale_factor=1,
+            is_mobile=False,
+            ignore_https_errors=True,
+        )
+
+        async def capture(target_url: str, issue_url: str, screenshot_name: str, site_name: str):
+            async with sem:
+                page = await context.new_page()
+                screenshot_path = screenshots_dir / screenshot_name
+                navigation_error = ""
+                try:
+                    await page.goto(
+                        target_url, wait_until="domcontentloaded",
+                        timeout=timeout_seconds * 1000,
+                    )
+                except PwError as exc:
+                    navigation_error = str(exc).splitlines()[0][:200]
+
+                try:
+                    if not page.url.startswith(("http://", "https://")):
+                        raise PwError(navigation_error or "Page did not navigate to a web URL")
+                    if target_url != issue_url:
+                        await page.evaluate(
+                            """target => {
+                                const broken = new URL(target);
+                                const link = Array.from(document.querySelectorAll('a[href]')).find(a => {
+                                    try {
+                                        const href = new URL(a.href);
+                                        return href.hostname === broken.hostname &&
+                                               href.pathname === broken.pathname;
+                                    } catch (_) {
+                                        return false;
+                                    }
+                                });
+                                if (link) link.scrollIntoView({block: 'center'});
+                            }""",
+                            issue_url,
+                        )
+                    await page.wait_for_timeout(1000)
+                    await page.screenshot(
+                        path=str(screenshot_path), full_page=False, timeout=20000,
+                    )
+                    completed[0] += 1
+                    log.info("Screenshot %d/%d | %s | %s", completed[0], len(jobs),
+                             site_name, screenshot_path.name)
+                    if navigation_error:
+                        log.warning("Captured after navigation warning for %s: %s",
+                                    target_url, navigation_error)
+                except PwError as exc:
+                    failed[0] += 1
+                    log.error("Screenshot failed for %s (%s): %s",
+                              target_url, screenshot_name, str(exc).splitlines()[0][:200])
+                finally:
+                    await page.close()
+
+        try:
+            await asyncio.gather(*(capture(*job) for job in jobs))
+        finally:
+            await context.close()
+            await browser.close()
+
+    log.info("Issue screenshots: %d captured, %d failed | %s",
+             completed[0], failed[0], screenshots_dir)
+    return 2 if failed[0] else 0
 
 
 # ---------------------------------------------------------------------------
@@ -924,6 +1071,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--input", default=default_input,
         help=f"Path to the all_pages report CSV (default: {default_input})",
+    )
+    p.add_argument(
+        "--issue-screenshots", action="store_true",
+        help="Capture desktop screenshots for pages-checker issues instead of checking media",
+    )
+    p.add_argument(
+        "--issues-input",
+        help="Pages-checker issue CSV (default: newest check_issues CSV in reports/ or this folder)",
     )
     p.add_argument("--site", nargs="*", help="Only check these site numbers")
     p.add_argument(

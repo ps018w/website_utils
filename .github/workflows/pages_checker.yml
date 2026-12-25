@@ -78,6 +78,25 @@ jobs:
           echo "Running: python pages_checker.py $ARGS"
           python pages_checker.py $ARGS
 
+      - name: Capture issue screenshots
+        run: |
+          ISSUE_FILE="$(find reports -maxdepth 1 -type f -name 'check_issues_*.csv' -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2-)"
+          if [ -z "$ISSUE_FILE" ]; then
+            echo "No pages-checker issue CSV found in reports/."
+            exit 1
+          fi
+          echo "Capturing screenshots from $ISSUE_FILE"
+          python image_checker.py --issue-screenshots --issues-input "$ISSUE_FILE"
+
+      - name: Upload issue screenshots
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: issue-screenshots-${{ github.run_id }}
+          path: reports/issue_screenshots/
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Upload reports
         uses: actions/upload-artifact@v4
         if: always()          # upload even when the checker found issues (exit 1)
