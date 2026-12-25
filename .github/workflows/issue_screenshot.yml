@@ -1,0 +1,83 @@
+name: Issue Screenshots (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_report:
+        description: 'Repository-relative path to the issue CSV.'
+        required: true
+        default: 'check_issues_2026-12-25.csv'
+        type: string
+      rows:
+        description: 'Optional inclusive issue row range, excluding the CSV header (e.g. 5-10).'
+        required: false
+        default: ''
+        type: string
+      email:
+        description: 'Send the screenshot report email with the ZIP attached.'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  issue-screenshots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m playwright install chromium --with-deps
+
+      - name: Validate issue report
+        env:
+          ISSUE_REPORT: ${{ inputs.issue_report }}
+        run: |
+          if [ ! -f "$ISSUE_REPORT" ]; then
+            echo "::error::Issue CSV not found: $ISSUE_REPORT"
+            echo "Commit the CSV to the repository or choose another repository-relative path."
+            exit 1
+          fi
+
+      - name: Capture issue screenshots
+        env:
+          ISSUE_REPORT: ${{ inputs.issue_report }}
+          ISSUE_ROWS: ${{ inputs.rows }}
+          SEND_EMAIL: ${{ inputs.email }}
+          EMAIL_USER: ${{ secrets.EMAIL_USER }}
+          EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
+        run: |
+          ARGS=(--input "$ISSUE_REPORT")
+          if [ -n "$ISSUE_ROWS" ]; then
+            ARGS+=(--rows "$ISSUE_ROWS")
+          fi
+          if [ "$SEND_EMAIL" = "true" ]; then
+            ARGS+=(--email)
+          else
+            ARGS+=(--no-email)
+          fi
+          python issue_screenshot.py "${ARGS[@]}"
+
+      - name: Upload screenshots and ZIP
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue-screenshots-${{ github.run_id }}
+          path: |
+            reports/issue_screenshots/
+            reports/issue_screenshots_*.zip
+          if-no-files-found: warn
+          retention-days: 30

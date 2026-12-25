@@ -277,10 +277,14 @@ def render_email(summary, head, attach_names):
         else:
             issue = "NO Issue"
         color = "#FFC7CE" if r["status"] == "Not OK" else "#C6EFCE"
+        screenshot_cell = (
+            f"<td data-screenshot-site='{esc(r['id'])}' style='{td}'></td>"
+            if r["bullets"] else f"<td style='{td}'></td>"
+        )
         rows.append(f"<tr><td style='{td}'>{esc(r['id'])}</td><td style='{td}'>{esc(r['name'])}</td>"
                     f"<td style='{td}'><a href='{esc(r['website'])}'>{esc(r['website'])}</a></td>"
                     f"<td style='{td};background:{color};font-weight:bold;text-align:center;white-space:nowrap'>{r['status']}</td>"
-                    f"<td style='{td}'>{issue}</td><td style='{td}'></td>"
+                    f"<td style='{td}'>{issue}</td>{screenshot_cell}"
                     f"<td style='{td}'>{esc(r['desc'])}</td></tr>")
     html = ("<html><body style='font-family:Calibri,Arial,sans-serif;font-size:14px'>"
             + "".join(f"<p style='margin:2px 0'>{esc(h)}</p>" for h in head)
@@ -291,6 +295,21 @@ def render_email(summary, head, attach_names):
             + "".join(rows) + "</table>"
             f"<p>All issues are in the attached CSV: <b>{esc(', '.join(attach_names))}</b></p></body></html>")
     return "\n".join(text), html
+
+
+def save_email_body(out_dir: Path, day: str, tag: str, text_body: str, html_body: str):
+    """Save the rendered message for the follow-up screenshot email."""
+    stem = f"check_email_body_{day}{tag}"
+    paths = {
+        out_dir / f"{stem}.txt": text_body,
+        out_dir / f"{stem}.html": html_body,
+    }
+    if not tag:
+        paths[out_dir / "check_email_body_latest.txt"] = text_body
+        paths[out_dir / "check_email_body_latest.html"] = html_body
+    for path, body in paths.items():
+        path.write_text(body, encoding="utf-8")
+    return tuple(paths)
 
 
 # ------------------------------------------------------------------------------------------------ main
@@ -581,6 +600,11 @@ async def amain(args):
         text_body, html_body = render_email(summary, head, [p.name for p in attachments])
         subject = (f"{'[TEST] ' if args.site else ''}Website check {day}: {n_ok}/{len(summary)} sites OK"
                    + (f", {n_bad} Not OK" if n_bad else ""))
+        try:
+            saved_body_paths = save_email_body(out_dir, day, tag, text_body, html_body)
+            log.info("Saved reusable e-mail body: %s", ", ".join(p.name for p in saved_body_paths))
+        except OSError as e:
+            log.error("Could not save reusable e-mail body: %s", e)
         try:
             pl.send_email(es, subject, text_body, attachments, html=html_body)
             log.info("E-mail sent to %s (attached %s)", ", ".join(es["to"]),
