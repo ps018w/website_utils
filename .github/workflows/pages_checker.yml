@@ -4,9 +4,8 @@ name: Pages Checker
 # 6:00 PM IST  = 12:30 UTC
 on:
   schedule:
-    - cron: '45 6 * * *'     # TEMPORARY TEST: 06:45 UTC = 12:15 PM IST
-    - cron: '17 0 * * 1-6'   # Mon–Sat 5:47 AM IST (00:17 UTC) - off-peak
-    - cron: '17 12 * * 1-6'  
+    - cron: '17 0 * * 1-6'   # Mon–Sat 5:47 AM IST (00:17 UTC)
+    - cron: '17 12 * * 1-6'  # Mon–Sat 5:47 PM IST (12:17 UTC)  
   workflow_dispatch:
     inputs:
       site:
