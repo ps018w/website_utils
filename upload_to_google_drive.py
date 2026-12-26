@@ -3,10 +3,16 @@
 import argparse
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 
-DEFAULT_FILE = Path("reports/issue_screenshots/SNN Estates_issue1_proof.png")
+DEFAULT_FILE = (
+    Path("reports/issue_screenshots")
+    / datetime.now().strftime("%Y-%m-%d")
+    / "SNN Estates"
+    / "SNN Estates_issue1_proof.png"
+)
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 

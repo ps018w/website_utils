@@ -86,6 +86,8 @@ jobs:
 
       - name: Capture issue screenshots
         if: github.event_name == 'schedule' || github.event.inputs.withsnapshot != 'true'
+        env:
+          TZ: Asia/Kolkata
         run: |
           ISSUE_FILE="$(find reports -maxdepth 1 -type f -name 'check_issues_*.csv' -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2-)"
           if [ -z "$ISSUE_FILE" ]; then

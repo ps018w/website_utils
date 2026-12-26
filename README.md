@@ -12,7 +12,7 @@ Manual runs support:
 - All sites or a site-number list
 - `compare`, `save`, or `approve` baseline mode
 - Optional email report
-- Browser concurrency and timeout
+- Browser concurrency (default: 2) and timeout
 - A `only-problems` CSV option
 
 Reports and screenshots are uploaded as a workflow artifact. Email sending
@@ -29,10 +29,13 @@ issue with:
 python website_checker.py --issue-screenshots
 ```
 
-Screenshots are saved in `reports/issue_screenshots/` as
-`Site-Name_1.png`, with the issue number counted per site. For external-link issues, the screenshot is taken
-on the page containing the link (`Found On`); otherwise it is taken on the issue
-URL. Use `--issues-input path\to\check_issues.csv` to select a specific report.
+Duplicate-word findings identify the repeated phrase in the issue description
+and mark that phrase with a red rectangle in the proof screenshot.
+Screenshots are saved under `reports/issue_screenshots/<date>/<site-name>/` as
+`<site-name>_issue1.png`, with the issue number counted per site. For
+external-link issues, the screenshot is taken on the page containing the link
+(`Found On`); otherwise it is taken on the issue URL. Use
+`--issues-input path\to\check_issues.csv` to select a specific report.
 The pages-checker email table includes a blank Screenshot column for manually
 adding uploaded links.
 
@@ -43,10 +46,15 @@ python pages_checker.py --withsnapshot --email
 ```
 
 As each site finishes checking, screenshots are captured for its issues using
-`issue_screenshot.py` and saved under `reports/issue_screenshots/`. The email
-Screenshot cell lists the captured image names, and the images are attached in
-a ZIP. In GitHub Actions, enable **Capture snapshots during checking** when
-manually running the Pages Checker workflow.
+`issue_screenshot.py` and saved under
+`reports/issue_screenshots/<date>/<site-name>/`. The
+email Screenshot column lists each image as a numbered entry (for example,
+`1.1 Amberstone Group_issue1.png` and
+`1.2 Amberstone Group_issue1_proof.png`), and the images are attached in a ZIP.
+Unrelated pop-up overlays are dismissed before capture; if the reported issue
+is inside a pop-up, it is kept visible and the issue is highlighted.
+In GitHub Actions, enable **Capture snapshots during checking** when manually
+running the Pages Checker workflow.
 
 When `pages_checker.py --email` runs, it also saves the plain-text and HTML
 email bodies in `reports/check_email_body_<date>.txt` and `.html` (with
@@ -55,7 +63,8 @@ email bodies in `reports/check_email_body_<date>.txt` and `.html` (with
 `issue_screenshot.py` uses the matching saved body
 when available, fills the Screenshot cell for sites with captured issues, and
 leaves the other rows unchanged. If no matching body is available, it sends its
-standalone issue table instead.
+standalone issue table instead. The Screenshot column lists images in
+site-based serial order.
 
 To capture screenshots from the dated issue CSV with a dedicated script, run:
 
@@ -66,12 +75,14 @@ python issue_screenshot.py
 It reads today's `check_issues_<date>.csv` from `reports\` or the repository
 root. If today's report is not available, it uses the newest dated, non-test
 issue report. It saves files such as `SNN Estates_issue1.png` and
-`SNN Estates_issue2.png` under `reports\issue_screenshots\<date>\`. Use `--input`
-to choose another issue CSV. It emails a per-issue table with the screenshot
+`SNN Estates_issue2.png` under
+`reports\issue_screenshots\<date>\SNN Estates\`. Use `--input` to choose another
+issue CSV. It emails a per-issue table with the screenshot
 filenames and attaches all captured images in a ZIP. Email settings are read
 from `config.env` using the same settings as `page_lister.py`; use `--no-email`
 to create the screenshots and ZIP without sending an email. `--email` is also
-accepted to make email sending explicit.
+accepted to make email sending explicit. Re-running on the same day clears
+that day's screenshot folder before capturing the new results.
 
 Screenshots use a 1728-pixel desktop viewport with a browser-style URL bar.
 Clickable cards get a transparent red outline; smaller text links are highlighted
@@ -130,9 +141,13 @@ The image checker also audits:
 - Video controls, captions/subtitles, posters, playback, and broken media
 
 When `--email` is used, the image checker sends a Pages-Checker-style HTML and
-plain-text summary with the status table, issue URLs, reasons, and proof
-screenshots. The CSV and proof/diff PNG files are attached. Reusable email
-bodies are saved as `reports/check_email_body_YYYY-MM-DD.txt/.html` plus
+plain-text summary with one row per checked page, including its test types,
+bulleted issues, and proof screenshot filenames. The email attaches the
+full per-check results CSV, the per-page
+`broken_images_issues_YYYY-MM-DD.csv` summary (including clean pages), and a
+`website_checker_issue_images_YYYY-MM-DD.zip` containing the proof and diff
+screenshots. Images are not attached individually. Reusable email bodies are
+saved as `reports/check_email_body_YYYY-MM-DD.txt/.html` plus
 `reports/check_email_body_latest.txt/.html`.
 
 Compare a later run with the previous successful run:
@@ -147,7 +162,8 @@ navigation failures, and redirected pages are not stored as baseline images.
 
 ## Upload a screenshot to Google Drive
 
-To upload `reports/issue_screenshots/SNN Estates_issue1_proof.png`:
+To upload today's `SNN Estates_issue1_proof.png` from
+`reports/issue_screenshots/<date>/SNN Estates/`:
 
 ```powershell
 python upload_to_google_drive.py --credentials credentials.json

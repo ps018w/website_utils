@@ -3,9 +3,9 @@
 
 import argparse
 import asyncio
-import base64
 import csv
 import html
+from io import BytesIO
 import logging
 import re
 import shutil
@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlparse
+
+from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent
 SCREENSHOT_WIDTH = 1728
@@ -96,32 +98,13 @@ def _parse_row_range(value: str) -> tuple[int, int]:
     return start, end
 
 
-def _browser_frame_html(browser_url: str, screenshot_bytes: bytes) -> str:
-    encoded_image = base64.b64encode(screenshot_bytes).decode("ascii")
+def _display_url(browser_url: str) -> str:
     parsed_url = urlparse(browser_url)
-    display_url = (
+    return (
         f"{parsed_url.netloc}{parsed_url.path}"
         f"{'?' + parsed_url.query if parsed_url.query else ''}"
         f"{'#' + parsed_url.fragment if parsed_url.fragment else ''}"
     ) or browser_url
-    escaped_url = html.escape(display_url)
-    return f"""<!doctype html>
-<html><head><meta charset="utf-8"><style>
-* {{ box-sizing: border-box; }}
-html, body {{ margin: 0; padding: 0; width: {SCREENSHOT_WIDTH}px; background: #fff; }}
-.toolbar {{ height: {BROWSER_BAR_HEIGHT}px; display: flex; align-items: center; gap: 18px;
-    padding: 0 16px; background: #f5eaf2; color: #554c54;
-    font: 22px Arial, sans-serif; }}
-.controls {{ display: flex; gap: 20px; white-space: nowrap; }}
-.address {{ height: 38px; flex: 1; overflow: hidden; white-space: nowrap;
-    text-overflow: ellipsis; border-radius: 22px; padding: 9px 16px;
-    background: #fff; font: 17px Arial, sans-serif; }}
-.page {{ display: block; width: {SCREENSHOT_WIDTH}px; height: {SCREENSHOT_HEIGHT}px; }}
-</style></head><body>
-<div class="toolbar"><div class="controls">‹ &nbsp; › &nbsp; ↻</div>
-<div class="address">{escaped_url}</div></div>
-<img class="page" src="data:image/png;base64,{encoded_image}" alt="Issue page screenshot">
-</body></html>"""
 
 
 def _proof_image_path(image_path: Path) -> Path:
@@ -141,24 +124,41 @@ h1 {{ font-size: 24px; font-weight: 500; }}
 </body></html>"""
 
 
-async def save_image_with_url(context, browser_url: str, image_bytes: bytes, image_path: Path):
-    frame_page = await context.new_page()
+async def save_image_with_url(browser_url: str, image_bytes: bytes, image_path: Path):
+    with Image.open(BytesIO(image_bytes)) as source:
+        page_image = source.convert("RGB").resize(
+            (SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT), Image.Resampling.LANCZOS,
+        )
+
+    framed_image = Image.new(
+        "RGB", (SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT + BROWSER_BAR_HEIGHT), "#ffffff",
+    )
+    draw = ImageDraw.Draw(framed_image)
+    draw.rectangle((0, 0, SCREENSHOT_WIDTH, BROWSER_BAR_HEIGHT), fill="#f5eaf2")
+
+    # Draw browser controls without creating a second page in Chromium.
+    draw.line(((29, 29), (17, 29), (24, 22)), fill="#554c54", width=2)
+    draw.line(((17, 29), (24, 36)), fill="#554c54", width=2)
+    draw.line(((53, 22), (61, 29), (53, 36)), fill="#554c54", width=2)
+    draw.arc((75, 20, 96, 39), start=35, end=315, fill="#554c54", width=2)
+    draw.polygon(((94, 19), (100, 22), (94, 25)), fill="#554c54")
+
+    address_box = (116, 10, SCREENSHOT_WIDTH - 16, 48)
+    draw.rounded_rectangle(address_box, radius=19, fill="#ffffff")
     try:
-        await frame_page.set_viewport_size({
-            "width": SCREENSHOT_WIDTH,
-            "height": SCREENSHOT_HEIGHT + BROWSER_BAR_HEIGHT,
-        })
-        await frame_page.set_content(
-            _browser_frame_html(browser_url, image_bytes),
-            wait_until="load",
-        )
-        await frame_page.screenshot(
-            path=str(image_path),
-            full_page=True,
-            timeout=20000,
-        )
-    finally:
-        await frame_page.close()
+        font = ImageFont.truetype("arial.ttf", 17)
+    except OSError:
+        font = ImageFont.load_default(size=17)
+    display_url = _display_url(browser_url)
+    max_text_width = address_box[2] - address_box[0] - 32
+    while display_url and draw.textbbox((0, 0), display_url, font=font)[2] > max_text_width:
+        display_url = display_url[:-1]
+    if display_url != _display_url(browser_url):
+        display_url = display_url.rstrip() + "..."
+    draw.text((address_box[0] + 16, 19), display_url, fill="#554c54", font=font)
+
+    framed_image.paste(page_image, (0, BROWSER_BAR_HEIGHT))
+    framed_image.save(image_path, format="PNG")
 
 
 async def dismiss_unrelated_popups(
@@ -570,7 +570,7 @@ async def _capture_all(
 
                     await page.wait_for_timeout(300)
                     page_image = await page.screenshot(full_page=False, timeout=20000)
-                    await save_image_with_url(context, target_url, page_image, image_path)
+                    await save_image_with_url(target_url, page_image, image_path)
                     captured[0] += 1
                     captured_paths.append(image_path)
                     log.info("Captured %s | %s", site_name, image_path.name)
@@ -611,7 +611,7 @@ async def _capture_all(
                                     full_page=False, timeout=20000,
                                 )
                                 await save_image_with_url(
-                                    context, issue_url, proof_image, proof_path,
+                                    issue_url, proof_image, proof_path,
                                 )
                                 captured[0] += 1
                                 captured_paths.append(proof_path)

@@ -6,7 +6,9 @@ not-loading images.  Takes a full-page screenshot for every page that has at
 least one broken image.
 
 Output (folder ./reports):
-  broken_images_YYYY-MM-DD.csv   — one row per broken image found
+  broken_images_YYYY-MM-DD.csv         — full run results
+  broken_images_issues_YYYY-MM-DD.csv  — one issue summary row per checked page
+  website_checker_issue_images_YYYY-MM-DD.zip — issue and diff screenshots
   screenshots/                   — PNG for each page that had broken images
   screenshots/issues/            — proof PNG for every detected issue
 
@@ -42,10 +44,14 @@ import smtplib
 import ssl
 import sys
 import shutil
+import zipfile
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import urlparse
+
+# Visual hashing is lightweight; keep BLAS from allocating a thread pool per page worker.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 try:
     from PIL import Image, ImageChops, ImageDraw
@@ -249,10 +255,38 @@ _PAGE_AUDIT_JS = """
     if (!htmlLang) add('content-missing-language', pageUrl, 'html-lang-attribute-missing', document.documentElement);
 
     const pageText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
-    const duplicateWord = pageText.match(/\\b([A-Za-z]{2,})\\s+\\1\\b/i);
+    let duplicateWord = null;
+    const duplicateScopeSelector =
+        'p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,dt,dd,div';
+    for (const scope of document.querySelectorAll(duplicateScopeSelector)) {
+        if (scope.closest('header,nav,footer,aside,[role="navigation"]') ||
+            scope.querySelector(duplicateScopeSelector)) continue;
+        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+        const text = [];
+        let textNode;
+        while ((textNode = walker.nextNode())) {
+            const parent = textNode.parentElement;
+            if (!parent || parent.closest(
+                'script,style,noscript,template,svg,[aria-hidden="true"]'
+            )) continue;
+            const style = window.getComputedStyle(parent);
+            if (style.display === 'none' || style.visibility === 'hidden' ||
+                Number(style.opacity || 1) <= 0.05 || parent.getClientRects().length === 0) {
+                continue;
+            }
+            text.push(textNode.nodeValue || '');
+        }
+        const match = text.join('').match(/\\b([A-Za-z]{2,})\\s+\\1\\b/i);
+        if (match) {
+            duplicateWord = {text: match[0], scope};
+            break;
+        }
+    }
     if (duplicateWord) {
+        const phrase = duplicateWord.text.replace(/\\s+/g, ' ');
         add('content-duplicate-word', pageUrl,
-            'duplicate-word-found: ' + duplicateWord[0], document.body);
+            `Repeated word "${phrase}" appears consecutively in this content block.`,
+            duplicateWord.scope, {highlightText: duplicateWord.text});
     }
 
     const placeholders = [
@@ -330,6 +364,160 @@ FIELDNAMES = [
     "Screenshot", "Baseline Screenshot", "Diff Screenshot",
     "Page Error", "Visual Change", "Viewport",
 ]
+
+ISSUE_SUMMARY_FIELDS = [
+    "Date", "Site #", "Site Name", "Page URL", "Test Type", "Issue", "Snapshot",
+]
+
+TYPE_BADGE = {
+    "broken-image":        ("#e74c3c", "Broken image"),
+    "broken-video":        ("#e67e22", "Video loading"),
+    "broken-iframe-video": ("#e67e22", "Video loading"),
+    "video-not-playable":  ("#e67e22", "Video playback"),
+    "redirect-external":   ("#8e44ad", "Bad redirect"),
+    "page-error":          ("#95a5a6", "Page error"),
+    "console-error":       ("#7f8c8d", "Console error"),
+    "request-failed":      ("#7f8c8d", "Request failed"),
+    "broken-link":         ("#c0392b", "Broken link"),
+    "seo-missing-title":   ("#16a085", "Missing SEO title"),
+    "seo-missing-description": ("#16a085", "Missing meta description"),
+    "seo-missing-canonical": ("#16a085", "Missing canonical"),
+    "seo-missing-robots":  ("#16a085", "Missing robots meta"),
+    "seo-h1":              ("#16a085", "H1 issue"),
+    "seo-missing-og-title": ("#16a085", "Missing OG title"),
+    "seo-missing-og-description": ("#16a085", "Missing OG description"),
+    "seo-missing-sitemap": ("#16a085", "Missing sitemap"),
+    "responsive-horizontal-overflow": ("#2980b9", "Responsiveness"),
+    "mobile-responsive-horizontal-overflow": ("#2980b9", "Mobile responsiveness"),
+    "mobile-responsive-clipped-content": ("#2980b9", "Mobile responsiveness"),
+    "content-placeholder": ("#8e44ad", "Placeholder content"),
+    "content-duplicate-word": ("#8e44ad", "Duplicate word"),
+    "content-missing-language": ("#8e44ad", "Missing language"),
+    "video-missing-controls": ("#e67e22", "Video controls missing"),
+    "video-missing-captions": ("#e67e22", "Video captions missing"),
+    "video-missing-poster": ("#e67e22", "Video poster missing"),
+    "visual-change":       ("#2980b9", "Visual change"),
+}
+
+
+def _page_issue_rows(results: list[dict]) -> list[dict]:
+    pages: dict[tuple[str, str, str], dict] = {}
+    for row in results:
+        site_number = str(row.get("Site #", ""))
+        site_name = str(row.get("Site Name", ""))
+        page_url = str(row.get("Page URL", ""))
+        key = (site_number, site_name, page_url)
+        page = pages.setdefault(key, {
+            "Date": row.get("Date", ""),
+            "Site #": site_number,
+            "Site Name": site_name,
+            "Page URL": page_url,
+            "test_types": [],
+            "issues": [],
+            "snapshots": [],
+        })
+
+        issue_type = str(row.get("Issue Type", "")).strip()
+        if row.get("Page Error"):
+            issue_type = "page-error"
+        if issue_type in ("", "ok") and not row.get("Page Error"):
+            continue
+
+        label = TYPE_BADGE.get(
+            issue_type, ("#555", issue_type.replace("-", " ").title()),
+        )[1]
+        if label not in page["test_types"]:
+            page["test_types"].append(label)
+
+        details = []
+        element_src = str(row.get("Element Src", "")).strip()
+        reason = str(row.get("Page Error") or row.get("Reason") or "").strip()
+        if element_src:
+            details.append(element_src)
+        if reason:
+            details.append(reason)
+        page["issues"].append(
+            f"- {label}: {' - '.join(details)}" if details else f"- {label}"
+        )
+
+        screenshot = str(row.get("Screenshot") or "").strip()
+        if screenshot:
+            snapshot = f"- {Path(screenshot).name} ({label})"
+            if snapshot not in page["snapshots"]:
+                page["snapshots"].append(snapshot)
+
+    summary_rows = []
+    for page in pages.values():
+        summary_rows.append({
+            "Date": page["Date"],
+            "Site #": page["Site #"],
+            "Site Name": page["Site Name"],
+            "Page URL": page["Page URL"],
+            "Test Type": "; ".join(page["test_types"]) or "All checks",
+            "Issue": "\n".join(page["issues"]) or "No issues detected",
+            "Snapshot": "\n".join(page["snapshots"]),
+        })
+    return summary_rows
+
+
+def _write_issue_summary_csv(path: Path, results: list[dict]) -> Path:
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=ISSUE_SUMMARY_FIELDS)
+        writer.writeheader()
+        writer.writerows(_page_issue_rows(results))
+    return path
+
+
+def _issue_image_paths(results: list[dict], root: Path) -> list[Path]:
+    image_paths: list[Path] = []
+    seen: set[Path] = set()
+    for row in results:
+        for key in ("Screenshot", "Diff Screenshot"):
+            value = str(row.get(key, "")).strip()
+            if not value:
+                continue
+            image_path = Path(value)
+            if not image_path.is_absolute():
+                image_path = root / image_path
+            if image_path.suffix.lower() != ".png":
+                continue
+            resolved = image_path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                image_paths.append(resolved)
+    return image_paths
+
+
+def _create_issue_images_zip(
+    image_paths: list[Path], zip_path: Path, screenshots_dir: Path,
+) -> tuple[int, int]:
+    archive_files: list[tuple[Path, str]] = []
+    seen: set[Path] = set()
+    missing_count = 0
+    screenshots_root = screenshots_dir.resolve()
+    for image_path in image_paths:
+        resolved = image_path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not resolved.is_file():
+            missing_count += 1
+            continue
+        if resolved.suffix.lower() != ".png":
+            continue
+        try:
+            archive_name = resolved.relative_to(screenshots_root).as_posix()
+        except ValueError:
+            raise ValueError(f"Issue image is outside the screenshots directory: {resolved}")
+        archive_files.append((resolved, archive_name))
+
+    if not archive_files:
+        return 0, missing_count
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for image_path, archive_name in archive_files:
+            archive.write(image_path, arcname=archive_name)
+    return len(archive_files), missing_count
+
 
 # Visual diff tuning
 _HASH_THRESHOLD = 8    # phash distance 0–64; ≤ this = "looks the same"
@@ -424,19 +612,36 @@ def _annotate_visual_proof(source: str, destination: Path, page_url: str) -> Non
         return
     try:
         image = Image.open(source).convert("RGB")
-        draw = ImageDraw.Draw(image)
-        label = f"PAGE: {page_url} | ISSUE: visual-change"
-        x1, y1 = 12, 12
-        text_width = max(200, min(image.width - 24, len(label) * 7))
-        box_height = 38
-        draw.rectangle((x1, y1, x1 + text_width, y1 + box_height),
-                       fill=(255, 255, 255), outline=(17, 17, 17), width=3)
-        draw.text((x1 + 8, y1 + 9), label[:text_width // 7], fill=(17, 17, 17))
+        toolbar_height = 58
+        framed = Image.new(
+            "RGB", (image.width, image.height + toolbar_height), (255, 255, 255)
+        )
+        framed.paste(image, (0, toolbar_height))
+        draw = ImageDraw.Draw(framed)
+        draw.rectangle((0, 0, image.width, toolbar_height), fill=(245, 234, 242))
+        draw.text((16, 20), "<    >    Reload", fill=(85, 76, 84))
+        address_left, address_right = 250, image.width - 16
+        draw.rounded_rectangle(
+            (address_left, 10, address_right, 48),
+            radius=19,
+            fill=(255, 255, 255),
+        )
+        parsed_url = urlparse(page_url)
+        display_url = f"{parsed_url.netloc}{parsed_url.path}"
+        if parsed_url.query:
+            display_url += f"?{parsed_url.query}"
+        if parsed_url.fragment:
+            display_url += f"#{parsed_url.fragment}"
+        max_chars = max(1, (address_right - address_left - 32) // 7)
+        if len(display_url) > max_chars:
+            display_url = display_url[:max_chars - 3] + "..."
+        draw.text((address_left + 14, 21), display_url, fill=(40, 40, 40))
         border = 6
-        draw.rectangle((border, border, image.width - border - 1,
-                        image.height - border - 1),
+        draw.rectangle((border, toolbar_height + border,
+                        image.width - border - 1,
+                        image.height + toolbar_height - border - 1),
                        outline=(255, 26, 26), width=border)
-        image.save(destination)
+        framed.save(destination)
     except Exception as exc:
         log.debug("Visual proof annotation failed: %s", exc)
         shutil.copy2(source, destination)
@@ -463,81 +668,167 @@ async def _issue_screenshot_at(
     issue_type: str,
     issue_number: int,
     issue_src: str = "",
+    highlight_text: str = "",
 ) -> str:
     """Capture and retain a proof screenshot for a detected issue."""
     issue_dir.mkdir(parents=True, exist_ok=True)
     slug = baseline_slug(row, url)
     ss_name = f"{slug}__{issue_type}_{issue_number}_proof.png"
     ss_path = str(issue_dir / ss_name)
+    from issue_screenshot import dismiss_unrelated_popups, save_image_with_url
+
+    await dismiss_unrelated_popups(page, issue_src, issue_type, highlight_text)
     target = max(0, scroll_y - 220)
     await page.evaluate(f"window.scrollTo(0, {target})")
     await page.wait_for_timeout(350)
     await page.evaluate(
         """
-        ({url, issueType, issueSrc, issueNumber}) => {
+        ({issueType, issueSrc, issueNumber, highlightText}) => {
             document.querySelectorAll('[data-proof-banner="1"]').forEach(el => el.remove());
+            document.querySelectorAll('[data-proof-marker="1"]').forEach(el => el.remove());
             document.querySelectorAll('[data-proof-highlight="1"]').forEach(el => {
                 el.style.outline = el.dataset.proofOriginalOutline || '';
                 el.style.outlineOffset = el.dataset.proofOriginalOffset || '';
+                el.style.backgroundColor = el.dataset.proofOriginalBackground || '';
                 delete el.dataset.proofOriginalOutline;
                 delete el.dataset.proofOriginalOffset;
+                delete el.dataset.proofOriginalBackground;
                 delete el.dataset.proofHighlight;
             });
+
+            if (issueType === 'content-duplicate-word' && highlightText) {
+                const scopeSelector =
+                    'p,h1,h2,h3,h4,h5,h6,li,blockquote,figcaption,dt,dd,div';
+                for (const scope of document.querySelectorAll(scopeSelector)) {
+                    if (scope.closest('header,nav,footer,aside,[role="navigation"]') ||
+                        scope.querySelector(scopeSelector)) continue;
+                    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+                    const textNodes = [];
+                    let combined = '';
+                    let textNode;
+                    while ((textNode = walker.nextNode())) {
+                        const parent = textNode.parentElement;
+                        if (!parent || parent.closest(
+                            'script,style,noscript,template,svg,[aria-hidden="true"]'
+                        )) continue;
+                        const style = getComputedStyle(parent);
+                        if (style.display === 'none' || style.visibility === 'hidden' ||
+                            Number(style.opacity || 1) <= 0.05 ||
+                            parent.getClientRects().length === 0) continue;
+                        const start = combined.length;
+                        combined += textNode.nodeValue || '';
+                        textNodes.push({node: textNode, start, end: combined.length});
+                    }
+                    const start = combined.toLowerCase().indexOf(highlightText.toLowerCase());
+                    if (start < 0) continue;
+                    const end = start + highlightText.length;
+                    const startNode = textNodes.find(item => start >= item.start && start < item.end);
+                    const endNode = textNodes.find(item => end > item.start && end <= item.end);
+                    if (!startNode || !endNode) continue;
+                    const range = document.createRange();
+                    range.setStart(startNode.node, start - startNode.start);
+                    range.setEnd(endNode.node, end - endNode.start);
+                    const rect = range.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    const marker = document.createElement('div');
+                    marker.dataset.proofMarker = '1';
+                    Object.assign(marker.style, {
+                        position: 'fixed',
+                        left: `${rect.left - 4}px`,
+                        top: `${rect.top - 4}px`,
+                        width: `${rect.width + 8}px`,
+                        height: `${rect.height + 8}px`,
+                        border: '3px solid #ff2222',
+                        background: 'rgba(255, 0, 0, 0.08)',
+                        boxSizing: 'border-box',
+                        pointerEvents: 'none',
+                        zIndex: '2147483647'
+                    });
+                    document.body.appendChild(marker);
+                    const label = document.createElement('div');
+                    label.dataset.proofMarker = '1';
+                    label.textContent = `Duplicate word: ${highlightText.replace(/\\s+/g, ' ')}`;
+                    Object.assign(label.style, {
+                        position: 'fixed',
+                        left: `${Math.max(2, rect.left)}px`,
+                        top: `${Math.max(2, rect.top - 34)}px`,
+                        padding: '5px 8px',
+                        color: '#fff',
+                        background: '#c00000',
+                        font: 'bold 14px Arial, sans-serif',
+                        pointerEvents: 'none',
+                        zIndex: '2147483647'
+                    });
+                    document.body.appendChild(label);
+                    return;
+                }
+            }
 
             let candidates = [];
             if (issueType.includes('image')) {
                 candidates = Array.from(document.querySelectorAll('img'));
             } else if (issueType.includes('video') || issueType.includes('iframe')) {
                 candidates = Array.from(document.querySelectorAll('video, iframe'));
+            } else if (issueType.includes('link')) {
+                candidates = Array.from(document.querySelectorAll('a[href]'));
             }
             if (issueSrc) {
+                const normalize = value => {
+                    try {
+                        const parsed = new URL(value, document.baseURI);
+                        const path = parsed.pathname.split('/').filter(Boolean).join('/');
+                        return parsed.origin + (path ? '/' + path : '');
+                    } catch (_) {
+                        return value;
+                    }
+                };
+                const targetSrc = normalize(issueSrc);
                 const matching = candidates.filter(el => {
-                    const elSrc = el.currentSrc || el.src || el.getAttribute('src') || '';
-                    return elSrc === issueSrc || elSrc.includes(issueSrc) || issueSrc.includes(elSrc);
+                    const elSrc = el.href || el.currentSrc || el.src ||
+                        el.getAttribute('src') || '';
+                    return normalize(elSrc) === targetSrc;
                 });
-                if (matching.length) candidates = matching;
+                candidates = matching;
             }
-            const target = candidates[issueNumber - 1] || candidates[0];
+            const target = issueSrc
+                ? candidates[0]
+                : (candidates[issueNumber - 1] || candidates[0]);
             if (target) {
                 const rect = target.getBoundingClientRect();
                 if (rect.width > 0 && rect.height > 0) {
                     target.dataset.proofOriginalOutline = target.style.outline;
                     target.dataset.proofOriginalOffset = target.style.outlineOffset;
+                    target.dataset.proofOriginalBackground = target.style.backgroundColor;
                     target.dataset.proofHighlight = '1';
-                    target.style.outline = '6px solid #ff1a1a';
-                    target.style.outlineOffset = '3px';
+                    if (rect.width > 320 && rect.height > 180) {
+                        target.style.outline = '4px solid #ff2222';
+                        target.style.outlineOffset = '0px';
+                    } else {
+                        target.style.backgroundColor = '#ffff00';
+                        target.style.outline = '3px solid #ff3333';
+                        target.style.outlineOffset = '6px';
+                    }
                 }
             }
-
-            const banner = document.createElement('div');
-            banner.dataset.proofBanner = '1';
-            banner.style.cssText =
-                'position:fixed!important;z-index:2147483647!important;left:12px!important;' +
-                'top:12px!important;max-width:calc(100vw - 24px)!important;' +
-                'background:rgba(255,255,255,.96)!important;color:#111!important;' +
-                'border:3px solid #111!important;border-radius:6px!important;' +
-                'padding:8px 10px!important;font:700 13px Arial,sans-serif!important;' +
-                'line-height:18px!important;white-space:normal!important;' +
-                'box-shadow:0 2px 8px rgba(0,0,0,.35)!important;';
-            const pageText = 'PAGE: ' + url;
-            const issueText = issueSrc ? 'ELEMENT/URL: ' + issueSrc : 'ISSUE: ' + issueType;
-            banner.textContent = pageText + ' | ' + issueText;
-            document.body.appendChild(banner);
         }
         """,
-        {"url": url, "issueType": issue_type, "issueSrc": issue_src,
-         "issueNumber": issue_number},
+        {"issueType": issue_type, "issueSrc": issue_src,
+         "issueNumber": issue_number, "highlightText": highlight_text},
     )
-    await page.screenshot(path=ss_path, full_page=False, timeout=15000)
+    screenshot_bytes = await page.screenshot(full_page=False, timeout=15000)
+    await save_image_with_url(url, screenshot_bytes, Path(ss_path))
     await page.evaluate(
         """
         () => {
             document.querySelectorAll('[data-proof-banner="1"]').forEach(el => el.remove());
+            document.querySelectorAll('[data-proof-marker="1"]').forEach(el => el.remove());
             document.querySelectorAll('[data-proof-highlight="1"]').forEach(el => {
                 el.style.outline = el.dataset.proofOriginalOutline || '';
                 el.style.outlineOffset = el.dataset.proofOriginalOffset || '';
+                el.style.backgroundColor = el.dataset.proofOriginalBackground || '';
                 delete el.dataset.proofOriginalOutline;
                 delete el.dataset.proofOriginalOffset;
+                delete el.dataset.proofOriginalBackground;
                 delete el.dataset.proofHighlight;
             });
         }
@@ -633,6 +924,7 @@ async def check_page(
                 ss = await _issue_screenshot_at(
                     page, audit_issue["scrollY"], row, url, issue_dir,
                     audit_issue["type"], i, audit_issue["src"],
+                    audit_issue.get("highlightText", ""),
                 )
             else:
                 ss = await _screenshot_at(
@@ -742,25 +1034,30 @@ async def check_page(
         parsed = urlparse(url)
         if parsed.path in ("", "/"):
             sitemap_url = f"{parsed.scheme}://{parsed.netloc}/sitemap.xml"
+            sitemap_issue_reason = ""
             try:
                 sitemap_response = await page.context.request.get(
                     sitemap_url, timeout=timeout_ms,
                 )
                 if sitemap_response.status >= 400:
-                    issues.append({
-                        "type": "seo-missing-sitemap",
-                        "src": sitemap_url,
-                        "alt": "", "id": "", "className": "",
-                        "reason": f"sitemap-not-found HTTP {sitemap_response.status}",
-                        "scrollY": 0, "visible": True, "screenshot": "",
-                    })
+                    sitemap_issue_reason = f"sitemap-not-found HTTP {sitemap_response.status}"
             except Exception as exc:
+                sitemap_issue_reason = (
+                    f"sitemap-request-failed: {type(exc).__name__}"
+                )
+            if sitemap_issue_reason:
+                proof = ""
+                if issue_dir is not None and row is not None:
+                    proof = await _issue_screenshot_at(
+                        page, 0, row, url, issue_dir,
+                        "seo-missing-sitemap", 1, sitemap_url,
+                    )
                 issues.append({
                     "type": "seo-missing-sitemap",
                     "src": sitemap_url,
                     "alt": "", "id": "", "className": "",
-                    "reason": f"sitemap-request-failed: {type(exc).__name__}",
-                    "scrollY": 0, "visible": True, "screenshot": "",
+                    "reason": sitemap_issue_reason,
+                    "scrollY": 0, "visible": True, "screenshot": proof,
                 })
 
         # -- broken images -------------------------------------------------------
@@ -898,20 +1195,35 @@ async def worker(
     visual_details: list[str] = []
     today_png = ""
     page_error_screenshot = ""
+    issues: list[dict] = []
+    err = ""
 
     async with sem:
-        page = await context.new_page()
+        page = None
+        browser = context.browser
         try:
+            if browser is None or not browser.is_connected():
+                raise PwError("Chromium browser disconnected before page creation")
+            page = await context.new_page()
             issues, err = await check_page(
                 page, url, screenshots_dir, timeout_ms, issue_dir, row,
             )
             page_failed = bool(err) or any(
                 issue["type"] == "redirect-external" for issue in issues
             )
-            if err and issue_dir is not None:
-                page_error_screenshot = await _issue_screenshot_at(
-                    page, 0, row, url, issue_dir, "page-error", 1, url,
-                )
+            if (err and issue_dir is not None and not page.is_closed()
+                    and browser.is_connected()):
+                try:
+                    page_error_screenshot = await _issue_screenshot_at(
+                        page, 0, row, url, issue_dir, "page-error", 1, url,
+                    )
+                except PwError as exc:
+                    log.warning(
+                        "Could not capture the page-error proof for %s: %s",
+                        url, str(exc).splitlines()[0][:200],
+                    )
+                    if not browser.is_connected():
+                        err = "Chromium disconnected while capturing the page-error proof."
 
             # --- visual diff: baseline this page and compare with the selected baseline ----
             if baseline_today is not None and not page_failed:
@@ -932,8 +1244,19 @@ async def worker(
                                 visual_proof = issue_dir / f"{slug}__visual-change_1_proof.png"
                                 _annotate_visual_proof(diff_png, visual_proof, url)
                                 diff_ss = str(visual_proof)
+        except PwError as exc:
+            err = f"{type(exc).__name__}: {str(exc).splitlines()[0][:200]}"
         finally:
-            await page.close()
+            if page is not None and not page.is_closed():
+                try:
+                    await page.close()
+                except PwError as exc:
+                    if browser is None or not browser.is_connected():
+                        log.warning("Chromium disconnected while closing %s: %s",
+                                    url, str(exc).splitlines()[0][:200])
+                        err = err or "Chromium browser disconnected while checking the page."
+                    else:
+                        raise
 
     done_counter[0] += 1
     n = done_counter[0]
@@ -1125,6 +1448,7 @@ async def amain(args: argparse.Namespace) -> int:
     screenshots_dir = reports_dir / "screenshots"
     screenshots_dir.mkdir(exist_ok=True)
     out_csv = reports_dir / f"broken_images_{day}.csv"
+    issues_csv = reports_dir / f"broken_images_issues_{day}.csv"
     issue_dir = screenshots_dir / "issues" / day
     if issue_dir.exists():
         shutil.rmtree(issue_dir)
@@ -1196,8 +1520,29 @@ async def amain(args: argparse.Namespace) -> int:
             for row in rows
         ]
         gathered = await asyncio.gather(*tasks, return_exceptions=True)
-        await context.close()
-        await browser.close()
+        if browser.is_connected():
+            try:
+                await context.close()
+            except PwError as exc:
+                if browser.is_connected():
+                    raise
+                log.warning(
+                    "Chromium disconnected while closing the browser context: %s",
+                    str(exc).splitlines()[0][:200],
+                )
+            try:
+                await browser.close()
+            except PwError as exc:
+                if browser.is_connected():
+                    raise
+                log.warning(
+                    "Chromium disconnected while closing the browser: %s",
+                    str(exc).splitlines()[0][:200],
+                )
+        if not browser.is_connected():
+            log.error(
+                "Chromium disconnected during the run; affected pages are recorded as errors."
+            )
 
     for item in gathered:
         if isinstance(item, Exception):
@@ -1224,6 +1569,8 @@ async def amain(args: argparse.Namespace) -> int:
         writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
         writer.writeheader()
         writer.writerows(write_rows)
+    _write_issue_summary_csv(issues_csv, all_results)
+    log.info("Issue summary CSV: %s", issues_csv)
 
     n_pages_broken  = len({r["Page URL"] for r in all_results if r["Issue Type"] not in ("ok", "page-error", "")})
     n_pages_error   = len({r["Page URL"] for r in all_results if r["Page Error"]})
@@ -1262,24 +1609,29 @@ async def amain(args: argparse.Namespace) -> int:
         n_visited = len(rows) - n_external
         plain, html = _build_email_body(
             all_results, n_visited, n_pages_broken,
-            n_broken_imgs, n_broken_vids, n_redirects, n_pages_error, n_visual_change, out_csv
+            n_broken_imgs, n_broken_vids, n_redirects, n_pages_error, n_visual_change, out_csv,
+            issue_summary_csv=issues_csv,
         )
         body_paths = _save_email_body(reports_dir, day, plain, html)
         log.info("Saved reusable e-mail body: %s", ", ".join(p.name for p in body_paths))
 
-        attachments = [out_csv]
-        seen_attachments: set[str] = set()
-        for row in all_results:
-            for key in ("Screenshot", "Diff Screenshot"):
-                proof = str(row.get(key, "")).strip()
-                if proof:
-                    resolved = Path(proof)
-                    if not resolved.is_absolute():
-                        resolved = ROOT / resolved
-                    proof_key = str(resolved)
-                    if proof_key not in seen_attachments and resolved.suffix.lower() == ".png":
-                        seen_attachments.add(proof_key)
-                        attachments.append(resolved)
+        issue_images = _issue_image_paths(all_results, ROOT)
+        attachments = [out_csv, issues_csv]
+        image_zip = reports_dir / f"website_checker_issue_images_{day}.zip"
+        try:
+            zipped_count, missing_count = _create_issue_images_zip(
+                issue_images, image_zip, screenshots_dir,
+            )
+        except (OSError, ValueError) as exc:
+            log.error("Could not create issue image ZIP %s: %s", image_zip, exc)
+            return 2
+        if missing_count:
+            log.warning("Skipped %d missing issue image(s) from the email ZIP", missing_count)
+        if zipped_count:
+            attachments.append(image_zip)
+            log.info("Added %d issue image(s) to %s", zipped_count, image_zip.name)
+        else:
+            log.info("No issue images were available to add to the email ZIP")
         try:
             note = _send_email(es, subject, plain, attachments, html=html)
             log.info("E-mail sent to %s%s", ", ".join(es["to"]),
@@ -1325,12 +1677,20 @@ async def _capture_issue_screenshots(
     if not required.issubset(columns):
         log.error("%s is not an issues CSV (needs columns: Site Name, URL)", csv_path)
         return 2
+    from issue_screenshot import prepare_screenshot_dir, site_folder_name
+
+    screenshots_dir = (
+        ROOT / "reports" / "issue_screenshots"
+        / datetime.now().strftime("%Y-%m-%d")
+    )
+    prepare_screenshot_dir(screenshots_dir)
     if not rows:
         log.info("No issue rows found in %s", csv_path)
         return 0
 
     counters: dict[str, int] = {}
     jobs = []
+
     for row in rows:
         issue_url = (row.get("URL") or "").strip()
         if not issue_url:
@@ -1340,18 +1700,16 @@ async def _capture_issue_screenshots(
         site_id = (row.get("Site #") or "").strip()
         counter_key = site_id or site_name
         counters[counter_key] = counters.get(counter_key, 0) + 1
-        site_slug = re.sub(r"[^A-Za-z0-9]+", "-", site_name).strip("-")[:80] or "site"
-        screenshot_name = f"{site_slug}_{counters[counter_key]}.png"
+        site_slug = site_folder_name(site_name)
+        screenshot_name = f"{site_slug}_issue{counters[counter_key]}.png"
         # For failed external links, capture the page containing the link, not the destination.
         target_url = (row.get("Found On") or "").strip() or issue_url
-        jobs.append((target_url, issue_url, screenshot_name, site_name))
+        jobs.append((target_url, issue_url, site_slug, screenshot_name, site_name))
 
     if not jobs:
         log.info("No issue URLs found in %s", csv_path)
         return 0
 
-    screenshots_dir = ROOT / "reports" / "issue_screenshots"
-    screenshots_dir.mkdir(parents=True, exist_ok=True)
     sem = asyncio.Semaphore(concurrency)
     completed = [0]
     failed = [0]
@@ -1371,10 +1729,16 @@ async def _capture_issue_screenshots(
             ignore_https_errors=True,
         )
 
-        async def capture(target_url: str, issue_url: str, screenshot_name: str, site_name: str):
+        async def capture(
+            target_url: str,
+            issue_url: str,
+            site_slug: str,
+            screenshot_name: str,
+            site_name: str,
+        ):
             async with sem:
                 page = await context.new_page()
-                screenshot_path = screenshots_dir / screenshot_name
+                screenshot_path = screenshots_dir / site_slug / screenshot_name
                 navigation_error = ""
                 try:
                     await page.goto(
@@ -1387,6 +1751,7 @@ async def _capture_issue_screenshots(
                 try:
                     if not page.url.startswith(("http://", "https://")):
                         raise PwError(navigation_error or "Page did not navigate to a web URL")
+                    screenshot_path.parent.mkdir(parents=True, exist_ok=True)
                     if target_url != issue_url:
                         await page.evaluate(
                             """target => {
@@ -1501,7 +1866,14 @@ def _send_email(es: dict, subject: str, body: str, attachments: list[Path],
             subtype="html",
         )
     for name, data, suffix in files:
-        if suffix == ".png":
+        if suffix == ".zip":
+            msg.add_attachment(
+                data,
+                maintype="application",
+                subtype="zip",
+                filename=name,
+            )
+        elif suffix == ".png":
             cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
             msg.add_attachment(
                 data,
@@ -1587,198 +1959,85 @@ def _build_email_body(
     n_error_pages: int,
     n_visual_changes: int,
     out_csv: Path,
+    issue_summary_csv: Path | None = None,
 ) -> tuple[str, str]:
-    """Return a Pages-Checker-style plain-text and HTML summary e-mail."""
+    """Return a page-by-page plain-text and HTML summary e-mail."""
     day = datetime.now().strftime("%Y-%m-%d")
     def _esc(s): return html_lib.escape(str(s))
 
-    TYPE_BADGE = {
-        "broken-image":        ("#e74c3c", "Broken image"),
-        "broken-video":        ("#e67e22", "Broken video"),
-        "broken-iframe-video": ("#e67e22", "Video not loading"),
-        "video-not-playable":  ("#e67e22", "Video not playable"),
-        "redirect-external":   ("#8e44ad", "Bad redirect"),
-        "page-error":          ("#95a5a6", "Page error"),
-        "console-error":       ("#7f8c8d", "Console error"),
-        "request-failed":      ("#7f8c8d", "Request failed"),
-        "broken-link":         ("#c0392b", "Broken link"),
-        "seo-missing-title":   ("#16a085", "Missing SEO title"),
-        "seo-missing-description": ("#16a085", "Missing meta description"),
-        "seo-missing-canonical": ("#16a085", "Missing canonical"),
-        "seo-missing-robots":  ("#16a085", "Missing robots meta"),
-        "seo-h1":              ("#16a085", "H1 issue"),
-        "seo-missing-og-title": ("#16a085", "Missing OG title"),
-        "seo-missing-og-description": ("#16a085", "Missing OG description"),
-        "seo-missing-sitemap": ("#16a085", "Missing sitemap"),
-        "responsive-horizontal-overflow": ("#2980b9", "Horizontal overflow"),
-        "mobile-responsive-horizontal-overflow": ("#2980b9", "Mobile horizontal overflow"),
-        "mobile-responsive-clipped-content": ("#2980b9", "Mobile clipped content"),
-        "content-placeholder": ("#8e44ad", "Placeholder content"),
-        "content-duplicate-word": ("#8e44ad", "Duplicate word"),
-        "content-missing-language": ("#8e44ad", "Missing language"),
-        "video-missing-controls": ("#e67e22", "Video controls missing"),
-        "video-missing-captions": ("#e67e22", "Captions missing"),
-        "video-missing-poster": ("#e67e22", "Video poster missing"),
-        "visual-change":       ("#2980b9", "Visual change"),
-    }
-
-    sites: dict[str, dict] = {}
-    visual_issue_pages: set[tuple[str, str]] = set()
-    for r in all_results:
-        site_name = str(r.get("Site Name", "")).strip() or "Unknown site"
-        site = sites.setdefault(site_name, {
-            "name": site_name,
-            "website": "",
-            "pages": set(),
-            "issues": [],
-            "screenshots": [],
-        })
-        page_url = str(r.get("Page URL", "")).strip()
-        if page_url:
-            site["pages"].add(page_url)
-            if not site["website"]:
-                parsed_page = urlparse(page_url)
-                site["website"] = (
-                    f"{parsed_page.scheme}://{parsed_page.netloc}"
-                    if parsed_page.scheme and parsed_page.netloc
-                    else page_url
-                )
-
-        issue_type = str(r.get("Issue Type", "")).strip()
-        if r.get("Page Error"):
-            issue_type = "page-error"
-        if issue_type not in ("", "ok", "page-error") or r.get("Page Error"):
-            reason = str(r.get("Reason", "")).strip()
-            if issue_type == "visual-change":
-                issue_text = reason or "Visual change from the previous successful baseline"
-                if page_url:
-                    issue_text += f"\nPage: {page_url}"
-                visual_issue_pages.add((site_name, page_url))
-            else:
-                label = TYPE_BADGE.get(issue_type, ("#555", issue_type))[1]
-                element_src = str(r.get("Element Src", "")).strip()
-                issue_text = label
-                if element_src:
-                    issue_text += f" - {element_src}"
-                if reason:
-                    issue_text += f" - {reason}"
-                if page_url:
-                    issue_text += f" (on {page_url})"
-            if issue_text not in site["issues"]:
-                site["issues"].append(issue_text)
-
-        for key in ("Screenshot", "Diff Screenshot"):
-            screenshot = str(r.get(key, "")).strip()
-            if screenshot:
-                name = Path(screenshot).name
-                if name not in site["screenshots"]:
-                    site["screenshots"].append(name)
-
-    # Include visual changes from older result formats that lack a separate issue row.
-    for r in all_results:
-        if r.get("Visual Change") != "yes":
-            continue
-        site_name = str(r.get("Site Name", "")).strip() or "Unknown site"
-        page_url = str(r.get("Page URL", "")).strip()
-        if (site_name, page_url) in visual_issue_pages:
-            continue
-        site = sites.setdefault(site_name, {
-            "name": site_name, "website": "", "pages": set(),
-            "issues": [], "screenshots": [],
-        })
-        if page_url:
-            site["pages"].add(page_url)
-        issue_text = str(r.get("Reason", "")).strip() or "Visual change from the previous successful baseline"
-        if page_url:
-            issue_text += f"\nPage: {page_url}"
-        if issue_text not in site["issues"]:
-            site["issues"].append(issue_text)
-        visual_issue_pages.add((site_name, page_url))
-        diff = str(r.get("Diff Screenshot", "")).strip()
-        if diff and Path(diff).name not in site["screenshots"]:
-            site["screenshots"].append(Path(diff).name)
-
-    site_rows = list(sites.values())
-    n_sites = len(site_rows)
-    n_not_ok = sum(bool(s["issues"]) for s in site_rows)
-    n_ok = n_sites - n_not_ok
-    n_issue_total = sum(len(s["issues"]) for s in site_rows)
+    page_rows = _page_issue_rows(all_results)
+    n_sites = len({row["Site #"] for row in page_rows})
+    n_not_ok = sum(row["Issue"] != "No issues detected" for row in page_rows)
+    n_ok = len(page_rows) - n_not_ok
+    n_issue_total = sum(
+        1 for row in all_results
+        if row.get("Issue Type", "") not in ("", "ok") or row.get("Page Error")
+    )
 
     lines = [
         f"Website check finished on {datetime.now():%Y-%m-%d %H:%M}",
         "",
-        f"Sites checked: {n_sites} | OK: {n_ok} | Not OK: {n_not_ok} | Issues in total: {n_issue_total}",
+        f"Sites checked: {n_sites} | Pages checked: {len(page_rows)} | OK: {n_ok} | "
+        f"Not OK: {n_not_ok} | Issues in total: {n_issue_total}",
         f"Tested: {n_pages} pages; {n_broken_pages} page(s) with issues.",
         "",
-        "# | Website Name | Website URL | Status | Issue | Screenshot | Description",
+        "# | Website Name | Page URL | Test Type | Issue | Snapshot",
     ]
-    plain_rows: list[str] = []
+    plain_rows = []
     html_rows: list[str] = []
     th = "padding:6px 10px;background:#1F4E78;color:#ffffff;border:1px solid #999999;text-align:left;font-weight:bold"
     td = "padding:6px 10px;border:1px solid #bbbbbb;vertical-align:top"
 
-    for index, site in enumerate(site_rows, start=1):
-        status = "Not OK" if site["issues"] else "OK"
-        page_count = len(site["pages"])
-        if site["issues"]:
-            issue_items = "".join(
-                f"{i}. {html_lib.escape(issue).replace(chr(10), '<br>')}<br>"
-                for i, issue in enumerate(site["issues"], start=1)
-            )
-            plain_issue = "\n".join(
-                f"{i}. {issue}" for i, issue in enumerate(site["issues"], start=1)
-            )
-        else:
-            issue_items = "NO Issue"
-            plain_issue = "NO Issue"
-        screenshots = ", ".join(site["screenshots"])
-        website = site["website"] or ""
-        description = f"{page_count} page(s) checked"
-        if n_broken_imgs or n_broken_vids or n_redirects or n_visual_changes:
-            description += (
-                f"; {n_broken_imgs} broken image(s), {n_broken_vids} broken video(s), "
-                f"{n_redirects} bad redirect(s), {n_visual_changes} visual change(s)"
-            )
-
+    for index, row in enumerate(page_rows, start=1):
+        status = "Not OK" if row["Issue"] != "No issues detected" else "OK"
+        color = "#FFC7CE" if status == "Not OK" else "#C6EFCE"
+        issue_html = html_lib.escape(row["Issue"]).replace("\n", "<br>")
+        test_type_html = html_lib.escape(row["Test Type"]).replace("; ", "<br>")
+        snapshot_html = html_lib.escape(row["Snapshot"]).replace("\n", "<br>")
+        page_url = row["Page URL"]
         lines.append(
-            f"{index} | {site['name']} | {website} | {status} | "
-            f"{plain_issue.replace(chr(10), ' ')} | {screenshots} | {description}"
+            f"{index} | {row['Site Name']} | {page_url} | {row['Test Type']} | "
+            f"{row['Issue'].replace(chr(10), ' ')} | {row['Snapshot'].replace(chr(10), ', ')}"
         )
         plain_rows.append(
-            f"{index:>3}  {site['name']}  [{status}]  {website}\n"
-            f"{plain_issue}\n       Screenshot: {screenshots or '[none]'}\n       {description}"
+            f"{index:>3}  {row['Site Name']}  [{status}]\n"
+            f"       Page: {page_url}\n"
+            f"       Test Type: {row['Test Type']}\n"
+            f"       Issue:\n{row['Issue']}\n"
+            f"       Snapshot:\n{row['Snapshot'] or '[none]'}"
         )
-        color = "#FFC7CE" if status == "Not OK" else "#C6EFCE"
-        screenshot_cell = html_lib.escape(screenshots) if screenshots else ""
         html_rows.append(
             f"<tr>"
             f"<td style='{td};text-align:center'>{index}</td>"
-            f"<td style='{td}'>{_esc(site['name'])}</td>"
-            f"<td style='{td}'><a href='{_esc(website)}'>{_esc(website)}</a></td>"
+            f"<td style='{td}'>{_esc(row['Site Name'])}</td>"
+            f"<td style='{td}'><a href='{_esc(page_url)}'>{_esc(page_url)}</a></td>"
             f"<td style='{td};background:{color};font-weight:bold;text-align:center;white-space:nowrap'>{status}</td>"
-            f"<td style='{td}'>{issue_items}</td>"
-            f"<td style='{td}'>{_esc(screenshot_cell)}</td>"
-            f"<td style='{td}'>{_esc(description)}</td>"
+            f"<td style='{td}'>{test_type_html}</td>"
+            f"<td style='{td}'>{issue_html}</td>"
+            f"<td style='{td}'>{snapshot_html}</td>"
             f"</tr>"
         )
 
-    lines += ["", f"All issues are in the attached CSV: {out_csv.name}", "", *plain_rows,
+    issue_csv_name = (issue_summary_csv or out_csv).name
+    lines += ["", f"Per-page issues and snapshots: {issue_csv_name}",
+              f"Full results: {out_csv.name}", "", *plain_rows,
               "", f"Full report: {out_csv}"]
     plain = "\n".join(lines)
     html = (
         "<html><body style='font-family:Calibri,Arial,sans-serif;font-size:14px'>"
         f"<p style='margin:2px 0'>Website check finished on {html_lib.escape(day)}</p>"
-        f"<p style='margin:2px 0'>Sites checked: {n_sites} | OK: {n_ok} | "
+        f"<p style='margin:2px 0'>Sites checked: {n_sites} | Pages checked: {len(page_rows)} | OK: {n_ok} | "
         f"Not OK: {n_not_ok} | Issues in total: {n_issue_total}</p>"
         f"<p style='margin:2px 0'>Tested: {n_pages} pages; {n_broken_pages} page(s) with issues.</p>"
         "<br><table style='border-collapse:collapse;font-size:13px;width:100%'>"
         f"<tr><th style='{th}'>#</th><th style='{th}'>Website Name</th>"
-        f"<th style='{th}'>Website URL</th><th style='{th}'>Status</th>"
-        f"<th style='{th}'>Issue</th><th style='{th}'>Screenshot</th>"
-        f"<th style='{th}'>Description</th></tr>"
+        f"<th style='{th}'>Page URL</th><th style='{th}'>Status</th>"
+        f"<th style='{th}'>Test Type</th><th style='{th}'>Issue</th>"
+        f"<th style='{th}'>Snapshot</th></tr>"
         + "".join(html_rows)
         + "</table>"
-        f"<p>All issues are in the attached CSV: <b>{_esc(out_csv.name)}</b></p>"
+        f"<p>Per-page issues and snapshots: <b>{_esc(issue_csv_name)}</b></p>"
+        f"<p>Full results: <b>{_esc(out_csv.name)}</b></p>"
         "</body></html>"
     )
     return plain, html
@@ -2000,8 +2259,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--site", nargs="*", help="Only check these site numbers")
     p.add_argument(
-        "--concurrency", type=int, default=5,
-        help="Number of browser tabs open at once (default: 5)",
+        "--concurrency", type=int, default=2,
+        help="Number of browser tabs open at once (default: 2)",
     )
     p.add_argument(
         "--timeout", type=int, default=30,
