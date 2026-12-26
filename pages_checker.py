@@ -235,7 +235,6 @@ def summarize(items, results, sites, skipped_sm, state_prev):
             bullets.insert(0, f"SSL certificate problem ({reason}): {n} URL{'s' if n != 1 else ''} of this site open only "
                               f"with the SSL check bypassed - the website's certificate must be fixed "
                               f"(every URL is listed in the attached CSV)")
-        bullets = [f"{n} - {b}" for n, b in enumerate(bullets, start=1)]
         desc = f"{p['pages']} page{'s' if p['pages'] != 1 else ''} and {p['ext']} external link{'s' if p['ext'] != 1 else ''} checked"
         if skipped_sm.get(sid):
             desc += f"; {skipped_sm[sid]} unlinked sitemap page{'s' if skipped_sm[sid] != 1 else ''} skipped"
@@ -245,6 +244,14 @@ def summarize(items, results, sites, skipped_sm, state_prev):
             desc += f"; {p['unverified']} link{'s' if p['unverified'] != 1 else ''} block automated checks (not verified)"
         out.append({"id": sid, "name": s["name"], "website": s["url"], "status": "Not OK" if bullets else "OK",
                     "bullets": bullets, "desc": desc, "n_issues": len(bullets), "screenshots": []})
+    issue_number = 0
+    for r in out:
+        numbered = []
+        for bullet in r["bullets"]:
+            issue_number += 1
+            numbered.append(f"{issue_number} - {bullet}")
+        r["bullets"] = numbered
+        r["n_issues"] = len(numbered)
     return out
 
 
@@ -259,7 +266,6 @@ def render_email(summary, head, attach_names):
             text.append(f"       - ... and {len(r['bullets']) - MAX_BULLETS} more (all of them are in the attached CSV)")
         if r["bullets"]:
             text.append("       Screenshot: " + (", ".join(r.get("screenshots", [])) or "[add link manually]"))
-        text.append(f"       {r['desc']}")
     text += ["", "All issues are in the attached CSV: " + ", ".join(attach_names)]
 
     th = "padding:6px 10px;background:#1F4E78;color:#ffffff;border:1px solid #999999;text-align:left;font-weight:bold"
@@ -268,12 +274,12 @@ def render_email(summary, head, attach_names):
     for r in summary:
         if r["bullets"]:
             lis = "".join(
-                f"<li style='margin:2px 0'>{esc(re.sub(r'^\\d+\\s+-\\s+', '', b))}</li>"
+                f"<li style='margin:2px 0'>{esc(b)}</li>"
                 for b in r["bullets"][:MAX_BULLETS]
             )
             if len(r["bullets"]) > MAX_BULLETS:
                 lis += f"<li><i>... and {len(r['bullets']) - MAX_BULLETS} more (all are in the attached CSV)</i></li>"
-            issue = f"<ol style='margin:0;padding-left:18px'>{lis}</ol>"
+            issue = f"<ul style='margin:0;padding-left:18px;list-style:none'>{lis}</ul>"
         else:
             issue = "NO Issue"
         color = "#FFC7CE" if r["status"] == "Not OK" else "#C6EFCE"
@@ -285,14 +291,13 @@ def render_email(summary, head, attach_names):
         rows.append(f"<tr><td style='{td}'>{esc(r['id'])}</td><td style='{td}'>{esc(r['name'])}</td>"
                     f"<td style='{td}'><a href='{esc(r['website'])}'>{esc(r['website'])}</a></td>"
                     f"<td style='{td};background:{color};font-weight:bold;text-align:center;white-space:nowrap'>{r['status']}</td>"
-                    f"<td style='{td}'>{issue}</td>{screenshot_cell}"
-                    f"<td style='{td}'>{esc(r['desc'])}</td></tr>")
+                    f"<td style='{td}'>{issue}</td>{screenshot_cell}</tr>")
     html = ("<html><body style='font-family:Calibri,Arial,sans-serif;font-size:14px'>"
             + "".join(f"<p style='margin:2px 0'>{esc(h)}</p>" for h in head)
             + "<br><table style='border-collapse:collapse;font-size:13px'>"
               f"<tr><th style='{th}'>#</th><th style='{th}'>Website Name</th><th style='{th}'>Website URL</th>"
               f"<th style='{th}'>Status</th><th style='{th}'>Issue</th><th style='{th}'>Screenshot</th>"
-              f"<th style='{th}'>Description</th></tr>"
+              f"</tr>"
             + "".join(rows) + "</table>"
             f"<p>All issues are in the attached CSV: <b>{esc(', '.join(attach_names))}</b></p></body></html>")
     return "\n".join(text), html
