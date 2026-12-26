@@ -102,6 +102,9 @@ html, body {{ margin: 0; padding: 0; width: {SCREENSHOT_WIDTH}px; background: #f
 
 
 def _proof_image_path(image_path: Path) -> Path:
+    match = re.fullmatch(r"(\d+)\.1", image_path.stem)
+    if match:
+        return image_path.with_name(f"{match.group(1)}.2{image_path.suffix}")
     return image_path.with_name(f"{image_path.stem}_proof{image_path.suffix}")
 
 
@@ -149,7 +152,7 @@ def _merge_saved_email_body(
 ) -> tuple[str, str] | None:
     screenshots_by_site: dict[str, dict] = {}
     for row in rows:
-        site_id = str(row.get("#") or "").strip()
+        site_id = str(row.get("Site #") or row.get("#") or "").strip()
         if not site_id:
             return None
         site = screenshots_by_site.setdefault(
@@ -476,10 +479,10 @@ async def capture_issue_rows(
             log.warning("Skipping issue with invalid URL: %s", issue_url)
             continue
 
+        counts["__issue_number__"] = counts.get("__issue_number__", 0) + 1
+        issue_number = counts["__issue_number__"]
         site_name = (row.get("Site Name") or "").strip() or "site"
-        site_slug = _site_filename(site_name)
-        counts[site_slug] = counts.get(site_slug, 0) + 1
-        image_path = output_dir / f"{site_slug}_issue{counts[site_slug]}.png"
+        image_path = output_dir / f"{issue_number}.1.png"
         found_on = (row.get("Found On") or "").strip()
         target_url = found_on if _http_url(found_on) else issue_url
         proof_path = _proof_image_path(image_path) if target_url != issue_url else None
@@ -521,6 +524,7 @@ async def main(args: argparse.Namespace) -> int:
     jobs = []
     report_rows = []
     row_range = args.rows
+    issue_number = 0
     for row_number, row in enumerate(rows, start=1):
         selected = row_range is None or row_range[0] <= row_number <= row_range[1]
         issue_url = (row.get("URL") or "").strip()
@@ -530,27 +534,23 @@ async def main(args: argparse.Namespace) -> int:
             continue
 
         site_name = (row.get("Site Name") or "").strip() or "site"
-        site_slug = _site_filename(site_name)
-        counts[site_slug] = counts.get(site_slug, 0) + 1
-        image_path = output_dir / f"{site_slug}_issue{counts[site_slug]}.png"
         if not selected:
             continue
+        issue_number += 1
+        image_path = output_dir / f"{issue_number}.1.png"
 
         found_on = (row.get("Found On") or "").strip()
         target_url = found_on if _http_url(found_on) else issue_url
         proof_path = _proof_image_path(image_path) if target_url != issue_url else None
         jobs.append((target_url, issue_url, image_path, proof_path, site_name))
-        description_parts = [(row.get("Status") or "").strip()]
-        if found_on:
-            description_parts.append(f"Found on: {found_on}")
         report_rows.append({
-            "#": (row.get("Site #") or "").strip(),
+            "#": str(issue_number),
+            "Site #": (row.get("Site #") or "").strip(),
             "Website Name": site_name,
             "Website URL": (row.get("Website URL") or "").strip(),
             "Status": "Not OK",
             "Issue": f"{(row.get('Type') or 'Issue').strip()}: {issue_url}",
             "Screenshot": image_path.name,
-            "Description": " | ".join(part for part in description_parts if part),
             "_issue_url": issue_url,
         })
 
@@ -654,7 +654,7 @@ def _render_email(
     rows: list[dict], report_path: Path, zip_path: Path,
 ) -> tuple[str, str]:
     columns = [
-        "#", "Website Name", "Website URL", "Status", "Issue", "Screenshot", "Description",
+        "#", "Website Name", "Website URL", "Status", "Issue", "Screenshot",
     ]
     plain_lines = [
         f"Website issue screenshots — {datetime.now():%Y-%m-%d}",
@@ -675,7 +675,7 @@ def _render_email(
             f"<td>{escaped[0]}</td><td>{escaped[1]}</td>"
             f"<td><a href=\"{escaped[2]}\">{escaped[2]}</a></td>"
             f"<td>{escaped[3]}</td><td>{issue_link}</td>"
-            f"<td>{escaped[5]}</td><td>{escaped[6]}</td>"
+            f"<td>{escaped[5]}</td>"
             "</tr>"
         )
 
