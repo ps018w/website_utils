@@ -36,7 +36,7 @@ on:
         description: 'Capture issue screenshots while checking and include their names in the email.'
         required: false
         type: boolean
-        default: false
+        default: true
 
 jobs:
   check:
