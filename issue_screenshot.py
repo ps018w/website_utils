@@ -8,6 +8,7 @@ import csv
 import html
 import logging
 import re
+import shutil
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -54,9 +55,31 @@ def _default_screenshot_dir() -> str:
     return f"reports/issue_screenshots/{datetime.now():%Y-%m-%d}"
 
 
-def _site_filename(site_name: str) -> str:
+def prepare_screenshot_dir(output_dir: Path) -> None:
+    if output_dir.exists():
+        if not output_dir.is_dir():
+            raise NotADirectoryError(f"Screenshot output path is not a directory: {output_dir}")
+        shutil.rmtree(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+
+def site_folder_name(site_name: str) -> str:
     safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", site_name).strip(" .-")
     return safe_name or "site"
+
+
+def _issue_image_path(output_dir: Path, site_name: str, issue_number: int) -> Path:
+    site_dir = site_folder_name(site_name)
+    return output_dir / site_dir / f"{site_dir}_issue{issue_number}.png"
+
+
+def number_screenshot_names(
+    site_id: str, names: list[str], start: int = 1,
+) -> list[str]:
+    return [
+        f"{site_id}.{index} {name}"
+        for index, name in enumerate(names, start=start)
+    ]
 
 
 def _http_url(value: str) -> bool:
@@ -102,9 +125,6 @@ html, body {{ margin: 0; padding: 0; width: {SCREENSHOT_WIDTH}px; background: #f
 
 
 def _proof_image_path(image_path: Path) -> Path:
-    match = re.fullmatch(r"(\d+)\.1", image_path.stem)
-    if match:
-        return image_path.with_name(f"{match.group(1)}.2{image_path.suffix}")
     return image_path.with_name(f"{image_path.stem}_proof{image_path.suffix}")
 
 
@@ -121,7 +141,7 @@ h1 {{ font-size: 24px; font-weight: 500; }}
 </body></html>"""
 
 
-async def _save_image_with_url(context, browser_url: str, image_bytes: bytes, image_path: Path):
+async def save_image_with_url(context, browser_url: str, image_bytes: bytes, image_path: Path):
     frame_page = await context.new_page()
     try:
         await frame_page.set_viewport_size({
@@ -141,10 +161,151 @@ async def _save_image_with_url(context, browser_url: str, image_bytes: bytes, im
         await frame_page.close()
 
 
-def _create_zip(image_paths: list[Path], zip_path: Path) -> None:
+async def dismiss_unrelated_popups(
+    page, issue_url: str = "", issue_type: str = "", issue_text: str = "",
+) -> None:
+    dismissed = await page.evaluate(
+        """
+        ({issueUrl, issueType, issueText}) => {
+            const visible = element => {
+                const rect = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+                return rect.width > 0 && rect.height > 0 &&
+                    style.display !== 'none' && style.visibility !== 'hidden' &&
+                    Number(style.opacity || 1) > 0.05;
+            };
+            const selector =
+                '[role="dialog"],[aria-modal="true"],[class*="modal"],[id*="modal"],' +
+                '[class*="popup"],[id*="popup"],[class*="lightbox"],[id*="lightbox"],' +
+                '[class*="fancybox"],[class*="mfp"]';
+            const closeSelector =
+                'button,[role="button"],a,[aria-label],[title],[class*="close"],[id*="close"]';
+            const isCloseButton = element => {
+                const label = [
+                    element.getAttribute('aria-label'), element.getAttribute('title'),
+                    element.className, element.id, element.textContent,
+                ].join(' ').trim();
+                return /close|dismiss|(?:^|\\s)[x×✕✖](?:\\s|$)/i.test(label);
+            };
+            const popups = new Set(
+                Array.from(document.querySelectorAll(selector)).filter(visible)
+            );
+            for (const control of document.querySelectorAll('button,[role="button"]')) {
+                if (!visible(control)) continue;
+                let ancestor = control.parentElement;
+                for (let depth = 0; ancestor && ancestor !== document.body && depth < 8;
+                     depth++, ancestor = ancestor.parentElement) {
+                    const rect = ancestor.getBoundingClientRect();
+                    const style = getComputedStyle(ancestor);
+                    const floating = ['fixed', 'sticky'].includes(style.position) &&
+                        rect.width >= 90 && rect.height >= 50 &&
+                        rect.width < innerWidth * 0.85 &&
+                        rect.height < innerHeight * 0.95 &&
+                        (rect.right >= innerWidth * 0.65 || rect.left <= innerWidth * 0.35) &&
+                        (rect.bottom >= innerHeight * 0.65 || rect.top <= innerHeight * 0.35);
+                    const controlRect = control.getBoundingClientRect();
+                    const upperRightControl = controlRect.width <= 64 &&
+                        controlRect.height <= 64 &&
+                        controlRect.top <= rect.top + Math.min(100, rect.height * 0.25) &&
+                        controlRect.right >= rect.right - 80;
+                    if (floating && (isCloseButton(control) || upperRightControl)) {
+                        popups.add(ancestor);
+                        break;
+                    }
+                }
+            }
+            const popupList = Array.from(popups).filter(visible);
+
+            if (issueUrl && /link|image|video|iframe/i.test(issueType)) {
+                const targetSelector = issueType.includes('link')
+                    ? 'a[href]'
+                    : 'img[src],img[srcset],video[src],iframe[src]';
+                const normalize = value => {
+                    try {
+                        const url = new URL(value, location.href);
+                        const path = url.pathname.split('/').filter(Boolean).join('/');
+                        return url.origin + (path ? '/' + path : '');
+                    } catch (_) {
+                        return value;
+                    }
+                };
+                const target = normalize(issueUrl);
+                const issueElements = Array.from(
+                    document.querySelectorAll(targetSelector)
+                ).filter(element => {
+                    const value = element.href || element.currentSrc || element.src ||
+                        element.getAttribute('src') || '';
+                    const candidate = normalize(value);
+                    return candidate && candidate === target;
+                });
+                const issueIsInPopup = popupList.some(popup => {
+                    const rect = popup.getBoundingClientRect();
+                    return (
+                        popup.matches('[role="dialog"],[aria-modal="true"]') ||
+                        rect.width * rect.height < innerWidth * innerHeight * 0.95
+                    ) && issueElements.some(element => popup.contains(element));
+                });
+                if (issueIsInPopup) return false;
+            }
+            if (issueText) {
+                const normalizedText = issueText.replace(/\\s+/g, ' ').trim().toLowerCase();
+                const issueIsInPopup = popupList.some(popup =>
+                    (popup.innerText || '').replace(/\\s+/g, ' ').toLowerCase()
+                        .includes(normalizedText)
+                );
+                if (issueIsInPopup) return false;
+            }
+
+            let count = 0;
+            for (const popup of popupList) {
+                if (!visible(popup)) continue;
+                const controls = Array.from(popup.querySelectorAll(
+                    'button,[role="button"]'
+                )).filter(visible);
+                const popupRect = popup.getBoundingClientRect();
+                const closeButton = controls.find(isCloseButton) ||
+                    controls.filter(element => {
+                        const rect = element.getBoundingClientRect();
+                        return rect.width <= 64 && rect.height <= 64 &&
+                            rect.top <= popupRect.top + Math.min(100, popupRect.height * 0.25) &&
+                            rect.right >= popupRect.right - 80;
+                    }).sort((left, right) =>
+                        right.getBoundingClientRect().right -
+                        left.getBoundingClientRect().right
+                    )[0];
+                if (closeButton) {
+                    closeButton.click();
+                } else {
+                    popup.style.setProperty('display', 'none', 'important');
+                }
+                count++;
+            }
+            const backdrops = Array.from(document.querySelectorAll(
+                '[class*="backdrop"],[id*="backdrop"],[class*="overlay"],[id*="overlay"]'
+            )).filter(visible);
+            for (const backdrop of backdrops) {
+                const rect = backdrop.getBoundingClientRect();
+                const style = getComputedStyle(backdrop);
+                if (style.position === 'fixed' &&
+                    rect.width >= innerWidth * 0.75 &&
+                    rect.height >= innerHeight * 0.6) {
+                    backdrop.style.setProperty('display', 'none', 'important');
+                    count++;
+                }
+            }
+            return count > 0;
+        }
+        """,
+        {"issueUrl": issue_url, "issueType": issue_type, "issueText": issue_text},
+    )
+    if dismissed:
+        await page.wait_for_timeout(400)
+
+
+def _create_zip(image_paths: list[Path], zip_path: Path, base_dir: Path) -> None:
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for image_path in image_paths:
-            archive.write(image_path, arcname=image_path.name)
+            archive.write(image_path, arcname=image_path.relative_to(base_dir).as_posix())
 
 
 def _merge_saved_email_body(
@@ -158,7 +319,14 @@ def _merge_saved_email_body(
         site = screenshots_by_site.setdefault(
             site_id, {"name": str(row.get("Website Name") or ""), "screenshots": []},
         )
-        site["screenshots"].append(str(row.get("Screenshot") or ""))
+        names = row.get("_screenshot_names")
+        if names is None:
+            names = [
+                name.strip()
+                for name in str(row.get("Screenshot") or "").split(",")
+                if name.strip()
+            ]
+        site["screenshots"].extend(names)
 
     matched_sites = set()
 
@@ -168,8 +336,15 @@ def _merge_saved_email_body(
         if site is None:
             return match.group(0)
         matched_sites.add(site_id)
-        names = "; ".join(site["screenshots"])
-        return f"<td{match.group(2)}>{html.escape(names)}</td>"
+        numbered_names = number_screenshot_names(site_id, site["screenshots"])
+        items = "".join(
+            f"<li>{html.escape(name)}</li>" for name in numbered_names
+        )
+        return (
+            f"<td{match.group(2)}>"
+            f"<ul style='margin:0;padding-left:18px;list-style:none'>{items}</ul>"
+            "</td>"
+        )
 
     html_body, _ = re.subn(
         r"<td data-screenshot-site='([^']*)'([^>]*)>.*?</td>",
@@ -205,8 +380,11 @@ def _merge_saved_email_body(
         )
         if screenshot_line is None:
             return None
-        names = "; ".join(site["screenshots"])
-        lines[screenshot_line] = f"       Screenshot: {names}"
+        numbered_names = number_screenshot_names(site_id, site["screenshots"])
+        lines[screenshot_line] = "       Screenshot:"
+        lines[screenshot_line + 1:screenshot_line + 1] = [
+            f"         {name}" for name in numbered_names
+        ]
 
     return "\n".join(lines), html_body
 
@@ -293,6 +471,12 @@ async def _capture_all(
                             navigation_error or "Page did not navigate to a web URL"
                         )
 
+                    await dismiss_unrelated_popups(
+                        page,
+                        issue_url if target_url != issue_url else "",
+                        "broken-link" if target_url != issue_url else "",
+                    )
+                    image_path.parent.mkdir(parents=True, exist_ok=True)
                     if target_url != issue_url:
                         await page.evaluate(
                             "document.documentElement.style.scrollBehavior = 'auto';"
@@ -386,7 +570,7 @@ async def _capture_all(
 
                     await page.wait_for_timeout(300)
                     page_image = await page.screenshot(full_page=False, timeout=20000)
-                    await _save_image_with_url(context, target_url, page_image, image_path)
+                    await save_image_with_url(context, target_url, page_image, image_path)
                     captured[0] += 1
                     captured_paths.append(image_path)
                     log.info("Captured %s | %s", site_name, image_path.name)
@@ -411,6 +595,8 @@ async def _capture_all(
                                 proof_error = f"HTTP {response.status}"
 
                             if proof_error:
+                                if proof_page.url.startswith(("http://", "https://")):
+                                    await dismiss_unrelated_popups(proof_page)
                                 try:
                                     page_text = await proof_page.locator("body").inner_text(timeout=1500)
                                 except PlaywrightError:
@@ -424,7 +610,7 @@ async def _capture_all(
                                 proof_image = await proof_page.screenshot(
                                     full_page=False, timeout=20000,
                                 )
-                                await _save_image_with_url(
+                                await save_image_with_url(
                                     context, issue_url, proof_image, proof_path,
                                 )
                                 captured[0] += 1
@@ -479,10 +665,10 @@ async def capture_issue_rows(
             log.warning("Skipping issue with invalid URL: %s", issue_url)
             continue
 
-        counts["__issue_number__"] = counts.get("__issue_number__", 0) + 1
-        issue_number = counts["__issue_number__"]
         site_name = (row.get("Site Name") or "").strip() or "site"
-        image_path = output_dir / f"{issue_number}.1.png"
+        site_slug = site_folder_name(site_name)
+        counts[site_slug] = counts.get(site_slug, 0) + 1
+        image_path = _issue_image_path(output_dir, site_name, counts[site_slug])
         found_on = (row.get("Found On") or "").strip()
         target_url = found_on if _http_url(found_on) else issue_url
         proof_path = _proof_image_path(image_path) if target_url != issue_url else None
@@ -491,7 +677,17 @@ async def capture_issue_rows(
     if not jobs:
         return 0, []
 
-    return await _capture_all(jobs, timeout_seconds, concurrency, output_dir)
+    status, captured_paths = await _capture_all(
+        jobs, timeout_seconds, concurrency, output_dir,
+    )
+    captured = set(captured_paths)
+    ordered_paths = []
+    for _, _, image_path, proof_path, _ in jobs:
+        if image_path in captured:
+            ordered_paths.append(image_path)
+        if proof_path is not None and proof_path in captured:
+            ordered_paths.append(proof_path)
+    return status, ordered_paths
 
 
 async def main(args: argparse.Namespace) -> int:
@@ -509,16 +705,21 @@ async def main(args: argparse.Namespace) -> int:
     if not required.issubset(columns):
         log.error("%s must contain columns: Site Name, URL", csv_path)
         return 2
-    if not rows:
-        log.info("No issues found in %s", csv_path)
-        return 0
 
+    default_output_dir = ROOT / _default_screenshot_dir()
     if args.output is None:
-        output_dir = ROOT / _default_screenshot_dir()
+        output_dir = default_output_dir
     else:
+        default_output_dir = ROOT / _default_screenshot_dir()
         output_dir = Path(args.output)
         if not output_dir.is_absolute():
             output_dir = ROOT / output_dir
+
+    if not rows:
+        if output_dir == default_output_dir:
+            prepare_screenshot_dir(output_dir)
+        log.info("No issues found in %s", csv_path)
+        return 0
 
     counts: dict[str, int] = {}
     jobs = []
@@ -534,10 +735,13 @@ async def main(args: argparse.Namespace) -> int:
             continue
 
         site_name = (row.get("Site Name") or "").strip() or "site"
+        site_slug = site_folder_name(site_name)
+        counts[site_slug] = counts.get(site_slug, 0) + 1
+        site_issue_number = counts[site_slug]
         if not selected:
             continue
         issue_number += 1
-        image_path = output_dir / f"{issue_number}.1.png"
+        image_path = _issue_image_path(output_dir, site_name, site_issue_number)
 
         found_on = (row.get("Found On") or "").strip()
         target_url = found_on if _http_url(found_on) else issue_url
@@ -551,6 +755,7 @@ async def main(args: argparse.Namespace) -> int:
             "Status": "Not OK",
             "Issue": f"{(row.get('Type') or 'Issue').strip()}: {issue_url}",
             "Screenshot": image_path.name,
+            "_screenshot_names": [image_path.name],
             "_issue_url": issue_url,
         })
 
@@ -559,6 +764,8 @@ async def main(args: argparse.Namespace) -> int:
             log.info("No valid issues in selected CSV rows %d-%d", *row_range)
         else:
             log.info("No issue rows with valid URLs in %s", csv_path)
+        if output_dir == default_output_dir:
+            prepare_screenshot_dir(output_dir)
         return 0
 
     if row_range:
@@ -591,6 +798,8 @@ async def main(args: argparse.Namespace) -> int:
             )
             return 2
 
+    if output_dir == default_output_dir:
+        prepare_screenshot_dir(output_dir)
     capture_status, captured_paths = await _capture_all(
         jobs, args.timeout, args.concurrency, output_dir,
     )
@@ -608,11 +817,12 @@ async def main(args: argparse.Namespace) -> int:
             image_paths.append(proof_path)
             screenshot_names.append(proof_path.name)
         report_row["Screenshot"] = ", ".join(screenshot_names)
+        report_row["_screenshot_names"] = screenshot_names
 
     zip_dir = ROOT / "reports" if args.output is None else output_dir.parent
     zip_path = zip_dir / f"issue_screenshots_{datetime.now():%Y-%m-%d}.zip"
     try:
-        _create_zip(image_paths, zip_path)
+        _create_zip(image_paths, zip_path, output_dir)
     except OSError as exc:
         log.error("Could not create screenshot ZIP %s: %s", zip_path, exc)
         return 2
@@ -664,18 +874,28 @@ def _render_email(
         "\t".join(columns),
     ]
     html_rows = []
+    screenshot_counts: dict[str, int] = {}
     for row in rows:
         values = [str(row.get(column, "")) for column in columns]
+        site_id = str(row.get("Site #") or row.get("#") or "").strip()
+        names = row.get("_screenshot_names")
+        if names is None:
+            names = [name.strip() for name in values[5].split(",") if name.strip()]
+        start = screenshot_counts.get(site_id, 0) + 1
+        numbered_names = number_screenshot_names(site_id, names, start)
+        screenshot_counts[site_id] = start + len(names) - 1
+        values[5] = "\n".join(numbered_names)
         plain_lines.append("\t".join(values))
         escaped = [html.escape(value, quote=True) for value in values]
         issue_url = str(row.get("_issue_url", ""))
         issue_link = f"<a href=\"{html.escape(issue_url, quote=True)}\">{escaped[4]}</a>"
+        screenshot_html = "<br>".join(html.escape(name) for name in numbered_names)
         html_rows.append(
             "<tr>"
             f"<td>{escaped[0]}</td><td>{escaped[1]}</td>"
             f"<td><a href=\"{escaped[2]}\">{escaped[2]}</a></td>"
             f"<td>{escaped[3]}</td><td>{issue_link}</td>"
-            f"<td>{escaped[5]}</td>"
+            f"<td>{screenshot_html}</td>"
             "</tr>"
         )
 

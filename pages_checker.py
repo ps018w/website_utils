@@ -257,6 +257,8 @@ def summarize(items, results, sites, skipped_sm, state_prev):
 
 def render_email(summary, head, attach_names):
     esc = html_lib.escape
+    from issue_screenshot import number_screenshot_names
+
     text = list(head) + [""]
     for r in summary:
         text.append(f"{r['id']:>3}  {r['name']}  [{r['status']}]  {r['website']}")
@@ -265,7 +267,14 @@ def render_email(summary, head, attach_names):
         if len(r["bullets"]) > MAX_BULLETS:
             text.append(f"       - ... and {len(r['bullets']) - MAX_BULLETS} more (all of them are in the attached CSV)")
         if r["bullets"]:
-            text.append("       Screenshot: " + (", ".join(r.get("screenshots", [])) or "[add link manually]"))
+            screenshots = number_screenshot_names(
+                str(r["id"]), r.get("screenshots", []),
+            )
+            if screenshots:
+                text.append("       Screenshot:")
+                text.extend(f"         {name}" for name in screenshots)
+            else:
+                text.append("       Screenshot: [add link manually]")
     text += ["", "All issues are in the attached CSV: " + ", ".join(attach_names)]
 
     th = "padding:6px 10px;background:#1F4E78;color:#ffffff;border:1px solid #999999;text-align:left;font-weight:bold"
@@ -283,9 +292,15 @@ def render_email(summary, head, attach_names):
         else:
             issue = "NO Issue"
         color = "#FFC7CE" if r["status"] == "Not OK" else "#C6EFCE"
-        screenshot_names = html_lib.escape(", ".join(r.get("screenshots", [])))
+        screenshot_names = number_screenshot_names(
+            str(r["id"]), r.get("screenshots", []),
+        )
+        screenshot_items = "".join(
+            f"<li>{esc(name)}</li>" for name in screenshot_names
+        )
         screenshot_cell = (
-            f"<td data-screenshot-site='{esc(r['id'])}' style='{td}'>{screenshot_names}</td>"
+            f"<td data-screenshot-site='{esc(r['id'])}' style='{td}'>"
+            f"<ul style='margin:0;padding-left:18px;list-style:none'>{screenshot_items}</ul></td>"
             if r["bullets"] else f"<td style='{td}'></td>"
         )
         rows.append(f"<tr><td style='{td}'>{esc(r['id'])}</td><td style='{td}'>{esc(r['name'])}</td>"
@@ -516,7 +531,11 @@ async def amain(args):
     snapshot_counts: dict[str, int] = {}
     snapshot_paths: list[Path] = []
     snapshots_by_site = defaultdict(list)
-    snapshot_dir = out_dir / "issue_screenshots"
+    snapshot_dir = out_dir / "issue_screenshots" / f"{day}{tag}"
+    if args.withsnapshot:
+        from issue_screenshot import prepare_screenshot_dir
+
+        prepare_screenshot_dir(snapshot_dir)
 
     async def run_site(sid):
         async with sem:
@@ -607,7 +626,10 @@ async def amain(args):
         try:
             with zipfile.ZipFile(snapshot_zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
                 for image_path in dict.fromkeys(snapshot_paths):
-                    archive.write(image_path, image_path.name)
+                    archive.write(
+                        image_path,
+                        image_path.relative_to(snapshot_dir).as_posix(),
+                    )
         except OSError as e:
             log.error("Could not create issue screenshot ZIP %s: %s", snapshot_zip_path, e)
             snapshot_zip_path = None
