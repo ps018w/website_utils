@@ -65,7 +65,17 @@ jobs:
           python -m pip install -r requirements.txt
           python -m playwright install chromium --with-deps
 
+      - name: Restore latest successful desktop baselines
+        id: restore-baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: reports/screenshots/baselines/latest
+          key: website-baseline-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            website-baseline-${{ github.ref_name }}-
+
       - name: Run website checker
+        id: website-check
         env:
           EMAIL_USER: ${{ secrets.EMAIL_USER }}
           EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
@@ -89,6 +99,13 @@ jobs:
 
           echo "Running: python website_checker.py ${ARGS[*]}"
           python website_checker.py "${ARGS[@]}"
+
+      - name: Save latest successful desktop baselines
+        if: always() && !cancelled() && steps.website-check.outcome != 'skipped'
+        uses: actions/cache/save@v4
+        with:
+          path: reports/screenshots/baselines/latest
+          key: website-baseline-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload website-check reports
         if: always()

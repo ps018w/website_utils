@@ -359,16 +359,23 @@ def baseline_site_prefix(row: dict) -> str:
     return f"S{site_number}_{site_slug}" if site_number else site_slug or "site"
 
 
-def merge_baseline_for_rows(source: Path, destination: Path, rows: list[dict]) -> None:
+def merge_baseline_for_rows(
+    source: Path,
+    destination: Path,
+    rows: list[dict],
+    *,
+    preserve_missing: bool = False,
+) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     prefixes = {baseline_site_prefix(row) for row in rows}
 
-    for entry in list(destination.iterdir()):
-        if any(entry.name.startswith(prefix) for prefix in prefixes):
-            if entry.is_dir():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
+    if not preserve_missing:
+        for entry in list(destination.iterdir()):
+            if any(entry.name.startswith(prefix) for prefix in prefixes):
+                if entry.is_dir():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
 
     if not source.exists():
         return
@@ -888,6 +895,7 @@ async def worker(
         return []
 
     visual_changed, diff_ss = False, ""
+    visual_details: list[str] = []
     today_png = ""
     page_error_screenshot = ""
 
@@ -918,10 +926,12 @@ async def worker(
                         diff_png = str(diff_dir / f"{slug}_diff.png")
                         visual_changed, diff_ss = _compare_baselines(
                             today_png, yest_png, diff_png)
-                        if visual_changed and issue_dir is not None:
-                            visual_proof = issue_dir / f"{slug}__visual-change_1_proof.png"
-                            _annotate_visual_proof(diff_png, visual_proof, url)
-                            diff_ss = str(visual_proof)
+                        if visual_changed:
+                            visual_details = _visual_change_details(today_png, yest_png)
+                            if issue_dir is not None:
+                                visual_proof = issue_dir / f"{slug}__visual-change_1_proof.png"
+                                _annotate_visual_proof(diff_png, visual_proof, url)
+                                diff_ss = str(visual_proof)
         finally:
             await page.close()
 
@@ -929,9 +939,15 @@ async def worker(
     n = done_counter[0]
     if err:
         log.warning("[%d/%d] ERROR   %s — %s", n, total, url, err)
-    elif issues:
-        types = ", ".join(sorted({i["type"] for i in issues}))
-        log.info("[%d/%d] ISSUES (%d: %s)  %s", n, total, len(issues), types, url)
+    elif issues or visual_changed:
+        issue_types = {i["type"] for i in issues}
+        if visual_changed:
+            issue_types.add("visual-change")
+        types = ", ".join(sorted(issue_types))
+        log.info(
+            "[%d/%d] ISSUES (%d: %s)  %s",
+            n, total, len(issues) + int(visual_changed), types, url,
+        )
     else:
         log.info("[%d/%d] ok      %s", n, total, url)
 
@@ -962,7 +978,7 @@ async def worker(
                 "Visual Change":  vc_val,
                 "Viewport":      f"{DESKTOP_VIEWPORT_WIDTH}x{DESKTOP_VIEWPORT_HEIGHT}",
             })
-    else:
+    elif not visual_changed:
         results.append({**base,
             "Issue Type":     "page-error" if err else "ok",
             "Element Src":    "",
@@ -973,6 +989,21 @@ async def worker(
             "Diff Screenshot": diff_ss,
             "Page Error":     err,
             "Visual Change":  vc_val,
+            "Viewport":      f"{DESKTOP_VIEWPORT_WIDTH}x{DESKTOP_VIEWPORT_HEIGHT}",
+        })
+
+    if visual_changed:
+        results.append({**base,
+            "Issue Type":     "visual-change",
+            "Element Src":    "",
+            "Alt": "", "ID": "", "Class": "",
+            "Reason":         "Visual change from the previous successful baseline:\n"
+                              + "\n".join(f"- {detail}" for detail in visual_details),
+            "Screenshot":     diff_ss,
+            "Baseline Screenshot": today_png,
+            "Diff Screenshot": diff_ss,
+            "Page Error":     "",
+            "Visual Change":  "yes",
             "Viewport":      f"{DESKTOP_VIEWPORT_WIDTH}x{DESKTOP_VIEWPORT_HEIGHT}",
         })
 
@@ -1174,7 +1205,9 @@ async def amain(args: argparse.Namespace) -> int:
         else:
             all_results.extend(item)
 
-    merge_baseline_for_rows(baseline_today, baseline_latest, rows)
+    merge_baseline_for_rows(
+        baseline_today, baseline_latest, rows, preserve_missing=True
+    )
     log.info("Latest desktop baseline updated: %s", baseline_latest)
 
     if args.baseline == "approve":
@@ -1590,6 +1623,7 @@ def _build_email_body(
     }
 
     sites: dict[str, dict] = {}
+    visual_issue_pages: set[tuple[str, str]] = set()
     for r in all_results:
         site_name = str(r.get("Site Name", "")).strip() or "Unknown site"
         site = sites.setdefault(site_name, {
@@ -1616,7 +1650,10 @@ def _build_email_body(
         if issue_type not in ("", "ok", "page-error") or r.get("Page Error"):
             reason = str(r.get("Reason", "")).strip()
             if issue_type == "visual-change":
-                issue_text = "Visual change from the selected baseline"
+                issue_text = reason or "Visual change from the previous successful baseline"
+                if page_url:
+                    issue_text += f"\nPage: {page_url}"
+                visual_issue_pages.add((site_name, page_url))
             else:
                 label = TYPE_BADGE.get(issue_type, ("#555", issue_type))[1]
                 element_src = str(r.get("Element Src", "")).strip()
@@ -1637,21 +1674,26 @@ def _build_email_body(
                 if name not in site["screenshots"]:
                     site["screenshots"].append(name)
 
-    # Include visual changes not represented as issue rows.
+    # Include visual changes from older result formats that lack a separate issue row.
     for r in all_results:
         if r.get("Visual Change") != "yes":
             continue
         site_name = str(r.get("Site Name", "")).strip() or "Unknown site"
+        page_url = str(r.get("Page URL", "")).strip()
+        if (site_name, page_url) in visual_issue_pages:
+            continue
         site = sites.setdefault(site_name, {
             "name": site_name, "website": "", "pages": set(),
             "issues": [], "screenshots": [],
         })
-        page_url = str(r.get("Page URL", "")).strip()
         if page_url:
             site["pages"].add(page_url)
-        issue_text = f"Visual change from the selected baseline (on {page_url})"
+        issue_text = str(r.get("Reason", "")).strip() or "Visual change from the previous successful baseline"
+        if page_url:
+            issue_text += f"\nPage: {page_url}"
         if issue_text not in site["issues"]:
             site["issues"].append(issue_text)
+        visual_issue_pages.add((site_name, page_url))
         diff = str(r.get("Diff Screenshot", "")).strip()
         if diff and Path(diff).name not in site["screenshots"]:
             site["screenshots"].append(Path(diff).name)
@@ -1680,7 +1722,7 @@ def _build_email_body(
         page_count = len(site["pages"])
         if site["issues"]:
             issue_items = "".join(
-                f"{i}. {html_lib.escape(issue)}<br>"
+                f"{i}. {html_lib.escape(issue).replace(chr(10), '<br>')}<br>"
                 for i, issue in enumerate(site["issues"], start=1)
             )
             plain_issue = "\n".join(
@@ -1870,6 +1912,66 @@ def _compare_baselines(today_png: str, yesterday_png: str, diff_png: str) -> tup
     except Exception as exc:
         log.debug("Visual diff comparison failed: %s", exc)
         return False, ""
+
+
+def _visual_change_details(today_png: str, baseline_png: str) -> list[str]:
+    """Summarize changed screenshot dimensions and viewport regions."""
+    try:
+        current = Image.open(today_png).convert("RGB")
+        baseline = Image.open(baseline_png).convert("RGB")
+
+        details: list[str] = []
+        if current.size != baseline.size:
+            details.append(
+                "Screenshot size changed: "
+                f"{baseline.width}x{baseline.height}px -> "
+                f"{current.width}x{current.height}px."
+            )
+
+        width = max(current.width, baseline.width)
+        height = max(current.height, baseline.height)
+        current_canvas = Image.new("RGB", (width, height), "white")
+        baseline_canvas = Image.new("RGB", (width, height), "white")
+        current_canvas.paste(current, (0, 0))
+        baseline_canvas.paste(baseline, (0, 0))
+        changed_mask = ImageChops.difference(current_canvas, baseline_canvas)
+        changed_mask = changed_mask.convert("L").point(
+            lambda value: 255 if value > 24 else 0
+        )
+        changed_pixels = changed_mask.histogram()[255]
+        if changed_pixels:
+            changed_percent = changed_pixels * 100 / (width * height)
+            details.append(
+                f"Approximately {changed_percent:.2f}% of screenshot pixels changed."
+            )
+
+        regions: list[str] = []
+        for top in range(0, height, DESKTOP_VIEWPORT_HEIGHT):
+            bottom = min(top + DESKTOP_VIEWPORT_HEIGHT, height)
+            viewport = changed_mask.crop((0, top, width, bottom))
+            bounds = viewport.getbbox()
+            if bounds is None or viewport.histogram()[255] < _MIN_DIFF_AREA:
+                continue
+            left, region_top, right, region_bottom = bounds
+            regions.append(
+                f"x={left}-{right}px, y={top + region_top}-{top + region_bottom}px"
+            )
+
+        if regions:
+            shown = regions[:6]
+            details.append("Changed visual regions: " + "; ".join(shown) + ".")
+            if len(regions) > len(shown):
+                details.append(
+                    f"{len(regions) - len(shown)} additional viewport region(s) changed."
+                )
+        elif not changed_pixels:
+            details.append(
+                "A visual difference was detected; compare the baseline and diff screenshots."
+            )
+        return details
+    except (OSError, ValueError) as exc:
+        log.warning("Could not describe visual difference: %s", exc)
+        return ["Compare the baseline and diff screenshots for the changed appearance."]
 
 
 def build_parser() -> argparse.ArgumentParser:

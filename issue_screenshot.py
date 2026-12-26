@@ -15,11 +15,31 @@ from types import SimpleNamespace
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_REPORT = "check_issues_2026-12-25.csv"
 SCREENSHOT_WIDTH = 1728
 SCREENSHOT_HEIGHT = 900
 BROWSER_BAR_HEIGHT = 58
 log = logging.getLogger("issue_screenshot")
+
+
+def _default_report_path() -> Path:
+    today = datetime.now().strftime("%Y-%m-%d")
+    for path in (
+        ROOT / "reports" / f"check_issues_{today}.csv",
+        ROOT / f"check_issues_{today}.csv",
+    ):
+        if path.exists():
+            return path
+
+    dated_reports = []
+    for priority, folder in enumerate((ROOT / "reports", ROOT)):
+        for path in folder.glob("check_issues_*.csv"):
+            match = re.fullmatch(r"check_issues_(\d{4}-\d{2}-\d{2})", path.stem)
+            if match:
+                dated_reports.append((match.group(1), -priority, path))
+    if dated_reports:
+        return max(dated_reports)[2]
+
+    return ROOT / "reports" / f"check_issues_{today}.csv"
 
 
 def _resolve_input(input_path: str | None) -> Path:
@@ -27,10 +47,11 @@ def _resolve_input(input_path: str | None) -> Path:
         path = Path(input_path)
         return path if path.is_absolute() else ROOT / path
 
-    for path in (ROOT / "reports" / DEFAULT_REPORT, ROOT / DEFAULT_REPORT):
-        if path.exists():
-            return path
-    return ROOT / "reports" / DEFAULT_REPORT
+    return _default_report_path()
+
+
+def _default_screenshot_dir() -> str:
+    return f"reports/issue_screenshots/{datetime.now():%Y-%m-%d}"
 
 
 def _site_filename(site_name: str) -> str:
@@ -489,9 +510,12 @@ async def main(args: argparse.Namespace) -> int:
         log.info("No issues found in %s", csv_path)
         return 0
 
-    output_dir = Path(args.output)
-    if not output_dir.is_absolute():
-        output_dir = ROOT / output_dir
+    if args.output is None:
+        output_dir = ROOT / _default_screenshot_dir()
+    else:
+        output_dir = Path(args.output)
+        if not output_dir.is_absolute():
+            output_dir = ROOT / output_dir
 
     counts: dict[str, int] = {}
     jobs = []
@@ -585,7 +609,8 @@ async def main(args: argparse.Namespace) -> int:
             screenshot_names.append(proof_path.name)
         report_row["Screenshot"] = ", ".join(screenshot_names)
 
-    zip_path = output_dir.parent / f"issue_screenshots_{datetime.now():%Y-%m-%d}.zip"
+    zip_dir = ROOT / "reports" if args.output is None else output_dir.parent
+    zip_path = zip_dir / f"issue_screenshots_{datetime.now():%Y-%m-%d}.zip"
     try:
         _create_zip(image_paths, zip_path)
     except OSError as exc:
@@ -676,12 +701,12 @@ def main_cli() -> int:
     )
     parser.add_argument(
         "--input",
-        help=f"Issue CSV (default: reports/{DEFAULT_REPORT}, with root-folder fallback)",
+        help="Issue CSV (default: today's report, falling back to the newest dated report)",
     )
     parser.add_argument(
         "--output",
-        default="reports/issue_screenshots",
-        help="Screenshot output folder (default: reports/issue_screenshots)",
+        default=None,
+        help="Screenshot output folder (default: reports/issue_screenshots/<today>)",
     )
     parser.add_argument(
         "--rows", type=_parse_row_range,

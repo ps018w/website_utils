@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       issue_report:
-        description: 'Repository-relative path to the issue CSV.'
-        required: true
-        default: 'check_issues_2026-12-25.csv'
+        description: "Repository-relative issue CSV path; leave blank to select today's or the newest dated report."
+        required: false
+        default: ''
         type: string
       rows:
         description: 'Optional inclusive issue row range, excluding the CSV header (e.g. 5-10).'
@@ -23,6 +23,8 @@ jobs:
   issue-screenshots:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      TZ: Asia/Kolkata
     permissions:
       contents: read
 
@@ -46,15 +48,18 @@ jobs:
         env:
           ISSUE_REPORT: ${{ inputs.issue_report }}
         run: |
+          if [ -z "$ISSUE_REPORT" ]; then
+            ISSUE_REPORT="$(python -c 'from issue_screenshot import _resolve_input; print(_resolve_input(None))')"
+          fi
           if [ ! -f "$ISSUE_REPORT" ]; then
             echo "::error::Issue CSV not found: $ISSUE_REPORT"
-            echo "Commit the CSV to the repository or choose another repository-relative path."
+            echo "Commit the report to the repository or choose another repository-relative path."
             exit 1
           fi
+          echo "ISSUE_REPORT=$ISSUE_REPORT" >> "$GITHUB_ENV"
 
       - name: Capture issue screenshots
         env:
-          ISSUE_REPORT: ${{ inputs.issue_report }}
           ISSUE_ROWS: ${{ inputs.rows }}
           SEND_EMAIL: ${{ inputs.email }}
           EMAIL_USER: ${{ secrets.EMAIL_USER }}

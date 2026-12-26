@@ -1,5 +1,27 @@
 # website_utils
 
+## Website Checker workflow
+
+The **Website Checker** GitHub Actions workflow runs daily at 7:30 AM and
+8:00 PM IST and can also be started manually. It checks media, links, SEO,
+overflow, accessibility, and visual changes against the latest desktop
+screenshot baseline.
+
+Manual runs support:
+
+- All sites or a site-number list
+- `compare`, `save`, or `approve` baseline mode
+- Optional email report
+- Browser concurrency and timeout
+- A `only-problems` CSV option
+
+Reports and screenshots are uploaded as a workflow artifact. Email sending
+requires the `EMAIL_USER` and `EMAIL_APP_PASSWORD` repository secrets.
+Successfully loaded pages update the desktop baseline, which persists between
+workflow runs. Pages that fail to load keep their last successful baseline.
+The next run reports detected visual changes as a `visual-change` issue with
+bullet-point details about changed screenshot areas and dimensions.
+
 After running `pages_checker.py`, capture desktop screenshots for each reported
 issue with:
 
@@ -41,10 +63,11 @@ To capture screenshots from the dated issue CSV with a dedicated script, run:
 python issue_screenshot.py
 ```
 
-It reads `reports\check_issues_2026-12-25.csv` (falling back to the same file
-beside the script), and saves files such as `SNN Estates_issue1.png` and
-`SNN Estates_issue2.png` under `reports\issue_screenshots\`. Use `--input` to
-choose another issue CSV. It emails a per-issue table with the screenshot
+It reads today's `check_issues_<date>.csv` from `reports\` or the repository
+root. If today's report is not available, it uses the newest dated, non-test
+issue report. It saves files such as `SNN Estates_issue1.png` and
+`SNN Estates_issue2.png` under `reports\issue_screenshots\<date>\`. Use `--input`
+to choose another issue CSV. It emails a per-issue table with the screenshot
 filenames and attaches all captured images in a ZIP. Email settings are read
 from `config.env` using the same settings as `page_lister.py`; use `--no-email`
 to create the screenshots and ZIP without sending an email. `--email` is also
@@ -65,10 +88,10 @@ error. Proof images are included in the email's Screenshot column and ZIP.
 
 To run this script manually in GitHub Actions, use the **Issue Screenshots
 (Manual)** workflow. The selected issue CSV must be committed to the repository;
-the workflow defaults to `check_issues_2026-12-25.csv`. You can optionally
-select an inclusive row range and disable email. The screenshots and ZIP are
-uploaded as a workflow artifact. Sending email requires the repository secrets
-`EMAIL_USER` and `EMAIL_APP_PASSWORD`.
+leave the report path blank to automatically select today's or the newest dated
+report. You can optionally select an inclusive row range and disable email.
+The screenshots and ZIP are uploaded as a workflow artifact. Sending email
+requires the repository secrets `EMAIL_USER` and `EMAIL_APP_PASSWORD`.
 
 ## Desktop page baselines
 
