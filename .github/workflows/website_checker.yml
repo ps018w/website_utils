@@ -1,0 +1,104 @@
+name: Website Checker
+
+on:
+  schedule:
+    - cron: '0 2 * * *'  # 7:30 AM IST (02:00 UTC)
+    - cron: '30 14 * * *' # 8:00 PM IST (14:30 UTC)
+  workflow_dispatch:
+    inputs:
+      site:
+        description: 'Site number(s) to check (e.g. 1 or 1 2 5). Leave blank for ALL sites.'
+        required: false
+        default: ''
+        type: string
+      baseline:
+        description: 'Desktop screenshot baseline mode.'
+        required: false
+        default: compare
+        type: choice
+        options:
+          - compare
+          - save
+          - approve
+      email:
+        description: 'Send the website-check report email.'
+        required: false
+        default: true
+        type: boolean
+      concurrency:
+        description: 'Number of browser tabs open at once.'
+        required: false
+        default: '5'
+        type: string
+      timeout:
+        description: 'Page navigation timeout in seconds.'
+        required: false
+        default: '30'
+        type: string
+      only_problems:
+        description: 'Write only pages with broken media or errors to the CSV.'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  website-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m playwright install chromium --with-deps
+
+      - name: Run website checker
+        env:
+          EMAIL_USER: ${{ secrets.EMAIL_USER }}
+          EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
+          TZ: Asia/Kolkata
+        run: |
+          ARGS=(--baseline "${{ github.event_name == 'schedule' && 'compare' || inputs.baseline }}")
+          ARGS+=(--concurrency "${{ github.event_name == 'schedule' && '5' || inputs.concurrency }}")
+          ARGS+=(--timeout "${{ github.event_name == 'schedule' && '30' || inputs.timeout }}")
+
+          SITE="${{ github.event_name == 'schedule' && '' || inputs.site }}"
+          if [ -n "$SITE" ]; then
+            ARGS+=(--site $SITE)
+          fi
+
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.email }}" = "true" ]; then
+            ARGS+=(--email)
+          fi
+          if [ "${{ inputs.only_problems }}" = "true" ]; then
+            ARGS+=(--only-problems)
+          fi
+
+          echo "Running: python website_checker.py ${ARGS[*]}"
+          python website_checker.py "${ARGS[@]}"
+
+      - name: Upload website-check reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: website-check-${{ github.run_id }}
+          path: |
+            reports/broken_images_*.csv
+            reports/check_email_body_*.txt
+            reports/check_email_body_*.html
+            reports/screenshots/
+          if-no-files-found: warn
+          retention-days: 30
