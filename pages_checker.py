@@ -23,7 +23,7 @@ Output (folder ./reports):
   (a run for chosen sites, --site, adds _test to the names so a full run is never overwritten)
 
 E-mail (OFF by default, same login settings as page_lister.py - config.env):
-  one table with a row per site:  # | Website Name | Website URL | Status (OK / Not OK) | Issue (bullets) | Screenshot | Description
+  one table with a row per site:  # | Website Name | Website URL | Status (OK / Not OK) | Issue (bullets) | Screenshot((bullets))((bullets))
   python page_checker.py --email
   python page_checker.py --site 1 --email        # TEST with one site
 
