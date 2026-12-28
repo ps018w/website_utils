@@ -21,6 +21,14 @@ FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 SPREADSHEET_MIME_TYPE = "application/vnd.google-apps.spreadsheet"
 SNAPSHOT_FOLDER_PROPERTY = "website_utils_snapshot_folder"
 SNAPSHOT_FOLDER_MARKER = "pages_checker"
+SNAPSHOT_RETENTION_DAYS = 15
+REPORT_SPREADSHEET_PROPERTY = "website_utils_report_spreadsheet"
+REPORT_SPREADSHEET_MARKER = "pages_checker"
+REPORT_SPREADSHEET_NAME = "Website Check Reports"
+REPORT_HEADERS = [
+    "#", "Website Name", "Website URL", "Status", "Issue", "Description",
+    "Issue Screenshot",
+]
 log = logging.getLogger(__name__)
 
 
@@ -218,7 +226,7 @@ def prepare_snapshot_folder(
     drive,
     parent_folder_id: str | None,
     today: str | None = None,
-    retention_days: int = 7,
+    retention_days: int = SNAPSHOT_RETENTION_DAYS,
 ) -> tuple[str, int]:
     from googleapiclient.errors import HttpError
 
@@ -326,10 +334,13 @@ def upload_files(
 
     drive = build_service(credentials_path, token_path)
     snapshot_folder_id, old_folder_count = prepare_snapshot_folder(
-        drive, folder_id, today=today, retention_days=7,
+        drive, folder_id, today=today, retention_days=SNAPSHOT_RETENTION_DAYS,
     )
     if old_folder_count:
-        log.info("Moved %d Google Drive snapshot folder(s) older than 7 days to trash", old_folder_count)
+        log.info(
+            "Moved %d Google Drive snapshot folder(s) older than %d days to trash",
+            old_folder_count, SNAPSHOT_RETENTION_DAYS,
+        )
 
     uploaded = {}
     for path in resolved_paths:
@@ -368,16 +379,22 @@ def _sheet_screenshot_cell(site: dict) -> dict:
     return cell
 
 
-def _sheet_rows(summary: list[dict], head: list[str], attachment_names: list[str]) -> list[dict]:
-    rows = [{"values": [{"userEnteredValue": {"stringValue": line}}]} for line in head]
-    rows.append({"values": [{}]})
-    header = ["#", "Website Name", "Website URL", "Status", "Issue", "Screenshot"]
-    rows.append({
-        "values": [{"userEnteredValue": {"stringValue": value}} for value in header],
-    })
+def _sheet_rows(summary: list[dict]) -> list[dict]:
+    rows = [{
+        "values": [
+            {"userEnteredValue": {"stringValue": value}}
+            for value in REPORT_HEADERS
+        ],
+    }]
 
     for site in summary:
         website = str(site["website"])
+        bullets = site["bullets"]
+        issue_count = len(bullets)
+        issue_summary = (
+            f"{issue_count} issue{'s' if issue_count != 1 else ''} found"
+            if issue_count else "No issues found"
+        )
         rows.append({
             "values": [
                 {"userEnteredValue": {"stringValue": str(site["id"])}},
@@ -389,27 +406,87 @@ def _sheet_rows(summary: list[dict], head: list[str], attachment_names: list[str
                     ],
                 },
                 {"userEnteredValue": {"stringValue": str(site["status"])}},
-                {"userEnteredValue": {"stringValue": "\n".join(site["bullets"])}},
+                {"userEnteredValue": {"stringValue": issue_summary}},
+                {"userEnteredValue": {"stringValue": "\n".join(bullets)}},
                 _sheet_screenshot_cell(site),
             ],
         })
 
-    rows.append({"values": [{}]})
-    rows.append({
-        "values": [{
-            "userEnteredValue": {
-                "stringValue": "All issues are in the attached CSV: "
-                + ", ".join(attachment_names),
-            },
-        }],
-    })
     return rows
+
+
+def _find_report_spreadsheet(drive, parent_folder_id: str | None) -> dict | None:
+    parent_query = (
+        f"'{parent_folder_id}' in parents"
+        if parent_folder_id else "'root' in parents"
+    )
+    query = f"{parent_query} and mimeType='{SPREADSHEET_MIME_TYPE}' and trashed=false"
+    files = []
+    page_token = None
+    while True:
+        response = (
+            drive.files()
+            .list(
+                q=query,
+                fields="nextPageToken,files(id,name,webViewLink,appProperties)",
+                pageSize=1000,
+                pageToken=page_token,
+                corpora="allDrives",
+                includeItemsFromAllDrives=True,
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+        files.extend(response.get("files", []))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
+
+    managed = [
+        item for item in files
+        if (item.get("appProperties") or {}).get(REPORT_SPREADSHEET_PROPERTY)
+        == REPORT_SPREADSHEET_MARKER
+    ]
+    if len(managed) > 1:
+        raise RuntimeError(
+            "Multiple managed website-check spreadsheets exist in the configured Drive folder."
+        )
+    return managed[0] if managed else None
+
+
+def _share_report_spreadsheet(drive, spreadsheet_id: str, recipients: list[str]) -> None:
+    response = (
+        drive.permissions()
+        .list(
+            fileId=spreadsheet_id,
+            fields="permissions(type,emailAddress)",
+            supportsAllDrives=True,
+        )
+        .execute()
+    )
+    existing = {
+        str(permission.get("emailAddress", "")).casefold()
+        for permission in response.get("permissions", [])
+        if permission.get("type") == "user"
+    }
+    for address in recipients:
+        if address.casefold() in existing:
+            continue
+        drive.permissions().create(
+            fileId=spreadsheet_id,
+            body={
+                "type": "user",
+                "role": "reader",
+                "emailAddress": address,
+            },
+            fields="id",
+            sendNotificationEmail=False,
+            supportsAllDrives=True,
+        ).execute()
 
 
 def create_report_sheet(
     summary: list[dict],
-    head: list[str],
-    attachment_names: list[str],
     recipients: list[str],
     today: str | None = None,
     credentials_path: Path | None = None,
@@ -437,60 +514,139 @@ def create_report_sheet(
     folder_id = folder_id or os.environ.get("GOOGLE_DRIVE_FOLDER_ID")
     try:
         drive = build_service(credentials_path, token_path)
-        dated_folder_id, old_folder_count = prepare_snapshot_folder(
-            drive, folder_id, today=today, retention_days=7,
+        _, old_folder_count = prepare_snapshot_folder(
+            drive, folder_id, today=today,
+            retention_days=SNAPSHOT_RETENTION_DAYS,
         )
         if old_folder_count:
             log.info(
-                "Moved %d Google Drive snapshot folder(s) older than 7 days to trash",
-                old_folder_count,
+                "Moved %d Google Drive snapshot folder(s) older than %d days to trash",
+                old_folder_count, SNAPSHOT_RETENTION_DAYS,
             )
 
         current_date = date.fromisoformat(today) if today else datetime.now().date()
-        title = f"Website check {current_date.isoformat()} {datetime.now():%H%M%S}"
-        created = (
-            drive.files()
-            .create(
-                body={
-                    "name": title,
-                    "mimeType": SPREADSHEET_MIME_TYPE,
-                    "parents": [dated_folder_id],
+        current_tab = current_date.isoformat()
+        spreadsheet_file = _find_report_spreadsheet(drive, folder_id)
+        created_spreadsheet = spreadsheet_file is None
+        if created_spreadsheet:
+            metadata = {
+                "name": REPORT_SPREADSHEET_NAME,
+                "mimeType": SPREADSHEET_MIME_TYPE,
+                "appProperties": {
+                    REPORT_SPREADSHEET_PROPERTY: REPORT_SPREADSHEET_MARKER,
                 },
-                fields="id,webViewLink",
-                supportsAllDrives=True,
+            }
+            if folder_id:
+                metadata["parents"] = [folder_id]
+            spreadsheet_file = (
+                drive.files()
+                .create(
+                    body=metadata,
+                    fields="id,webViewLink",
+                    supportsAllDrives=True,
+                )
+                .execute()
             )
-            .execute()
-        )
-        spreadsheet_id = created.get("id")
+            log.info("Created persistent Google Sheets report.")
+
+        spreadsheet_id = spreadsheet_file.get("id")
         if not spreadsheet_id:
             raise RuntimeError("Google Drive did not return an ID for the report spreadsheet.")
-
-        for address in recipient_addresses:
-            drive.permissions().create(
-                fileId=spreadsheet_id,
-                body={
-                    "type": "user",
-                    "role": "reader",
-                    "emailAddress": address,
-                },
-                fields="id",
-                sendNotificationEmail=False,
-                supportsAllDrives=True,
-            ).execute()
+        _share_report_spreadsheet(drive, spreadsheet_id, recipient_addresses)
 
         sheets = build_service(
             credentials_path, token_path, api_name="sheets", api_version="v4",
         )
         spreadsheet = (
             sheets.spreadsheets()
-            .get(spreadsheetId=spreadsheet_id, fields="sheets(properties(sheetId))")
+            .get(
+                spreadsheetId=spreadsheet_id,
+                fields="sheets(properties(sheetId,title,gridProperties))",
+            )
             .execute()
         )
-        sheet_id = spreadsheet["sheets"][0]["properties"]["sheetId"]
-        report_rows = _sheet_rows(summary, head, attachment_names)
-        header_row = len(head) + 1
-        end_row = len(report_rows) - 2
-        requests = [
+        spreadsheet_sheets = [
+            sheet["properties"] for sheet in spreadsheet.get("sheets", [])
+        ]
+        if not spreadsheet_sheets:
+            raise RuntimeError("The report spreadsheet has no sheets to update.")
+
+        existing_tab = next(
+            (sheet for sheet in spreadsheet_sheets if sheet.get("title") == current_tab),
+            None,
+        )
+        date_tabs = []
+        for sheet in spreadsheet_sheets:
+            try:
+                tab_date = date.fromisoformat(str(sheet.get("title") or ""))
+            except ValueError:
+                continue
+            date_tabs.append((tab_date, sheet))
+        tab_cutoff = current_date - timedelta(days=15)
+        old_tabs = [
+            sheet for tab_date, sheet in date_tabs
+            if tab_date < tab_cutoff and sheet is not existing_tab
+        ]
+
+        rename_tab = False
+        if existing_tab:
+            sheet_id = existing_tab["sheetId"]
+        elif created_spreadsheet or (
+            len(spreadsheet_sheets) == 1
+            and spreadsheet_sheets[0].get("title") == "Sheet1"
+            and not date_tabs
+        ):
+            sheet_id = spreadsheet_sheets[0]["sheetId"]
+            rename_tab = True
+        else:
+            added = (
+                sheets.spreadsheets()
+                .batchUpdate(
+                    spreadsheetId=spreadsheet_id,
+                    body={
+                        "requests": [{
+                            "addSheet": {
+                                "properties": {
+                                    "title": current_tab,
+                                    "gridProperties": {
+                                        "rowCount": max(1, len(_sheet_rows(summary))),
+                                        "columnCount": len(REPORT_HEADERS),
+                                    },
+                                },
+                            },
+                        }],
+                    },
+                )
+                .execute()
+            )
+            try:
+                sheet_id = added["replies"][0]["addSheet"]["properties"]["sheetId"]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise RuntimeError("Google Sheets did not return the new daily tab ID.") from exc
+
+        report_rows = _sheet_rows(summary)
+        end_row = len(report_rows)
+        requests = [{
+            "updateCells": {
+                "range": {"sheetId": sheet_id},
+                "fields": "userEnteredValue,chipRuns,textFormatRuns",
+            },
+        }]
+        property_update = {
+            "properties": {
+                "sheetId": sheet_id,
+                "gridProperties": {
+                    "rowCount": max(1, len(report_rows)),
+                    "columnCount": len(REPORT_HEADERS),
+                },
+            },
+            "fields": "gridProperties.rowCount,gridProperties.columnCount",
+        }
+        if rename_tab:
+            property_update["properties"]["title"] = current_tab
+            property_update["fields"] = "title," + property_update["fields"]
+        requests.extend([
+            {"updateSheetProperties": property_update},
             {
                 "updateCells": {
                     "range": {
@@ -506,10 +662,10 @@ def create_report_sheet(
                 "repeatCell": {
                     "range": {
                         "sheetId": sheet_id,
-                        "startRowIndex": header_row,
-                        "endRowIndex": header_row + 1,
+                        "startRowIndex": 0,
+                        "endRowIndex": 1,
                         "startColumnIndex": 0,
-                        "endColumnIndex": 6,
+                        "endColumnIndex": 7,
                     },
                     "cell": {
                         "userEnteredFormat": {
@@ -536,10 +692,10 @@ def create_report_sheet(
                 "repeatCell": {
                     "range": {
                         "sheetId": sheet_id,
-                        "startRowIndex": header_row + 1,
-                        "endRowIndex": max(header_row + 1, end_row),
+                        "startRowIndex": 1,
+                        "endRowIndex": max(1, end_row),
                         "startColumnIndex": 0,
-                        "endColumnIndex": 6,
+                        "endColumnIndex": 7,
                     },
                     "cell": {
                         "userEnteredFormat": {
@@ -550,8 +706,8 @@ def create_report_sheet(
                     "fields": "userEnteredFormat",
                 },
             },
-        ]
-        for column, width in enumerate((55, 210, 300, 100, 560, 300)):
+        ])
+        for column, width in enumerate((55, 210, 300, 100, 560, 300, 300)):
             requests.append({
                 "updateDimensionProperties": {
                     "range": {
@@ -564,6 +720,10 @@ def create_report_sheet(
                     "fields": "pixelSize",
                 },
             })
+        requests.extend(
+            {"deleteSheet": {"sheetId": sheet["sheetId"]}}
+            for sheet in old_tabs
+        )
         sheets.spreadsheets().batchUpdate(
             spreadsheetId=spreadsheet_id,
             body={"requests": requests},
@@ -571,10 +731,13 @@ def create_report_sheet(
     except HttpError as exc:
         raise RuntimeError(f"Google Sheets report creation failed: {exc}") from exc
 
-    sheet_url = created.get("webViewLink")
+    sheet_url = spreadsheet_file.get("webViewLink")
     if not sheet_url:
         sheet_url = f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"
-    log.info("Created Google Sheets report: %s", sheet_url)
+    log.info(
+        "Updated Google Sheets tab %s; deleted %d tab(s) older than 15 days",
+        current_tab, len(old_tabs),
+    )
     return sheet_url
 
 

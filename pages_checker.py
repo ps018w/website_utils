@@ -717,8 +717,6 @@ async def amain(args):
                 sheet_url = await asyncio.to_thread(
                     create_report_sheet,
                     summary,
-                    head,
-                    [path.name for path in attachments],
                     recipients=es["to"],
                     today=day,
                 )
