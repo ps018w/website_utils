@@ -41,7 +41,7 @@ on:
         description: 'Upload snapshots to Google Drive and include shareable image links in the email.'
         required: false
         type: boolean
-        default: false
+        default: true
 
 jobs:
   check:
