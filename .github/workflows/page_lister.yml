@@ -1,8 +1,8 @@
 name: Page Lister
 
 on:
-  schedule:
-    - cron: '30 4 */2 * *'  # Alternate days 10:00 AM IST (04:30 UTC)
+  #schedule:
+  #  - cron: '30 4 */2 * *'  # Alternate days 10:00 AM IST (04:30 UTC)
   workflow_dispatch:
     inputs:
       site:
