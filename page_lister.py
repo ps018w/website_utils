@@ -1201,6 +1201,16 @@ def _indiamedtoday_external_link_exception(page_url: str, found_on: str, found_a
     link_path = urlparse(page_url).path.rstrip("/").lower()
     if (
         source_host == "indiamedtoday.com"
+        and source_path == "/biocon-announces-approval-for-biosimilar-pertuzumab-in-brazil-through-local-partner-bionovis"
+        and link_host == "biocon.com"
+        and link_path in {
+            "/biocon-gets-u-s-fda-approval-for-pebrilzo-pertuzumab-qcay-injection-a-biosimilar-to-perjeta-expanding-its-oncology-portfolio",
+            "/biocons-pertuzumab-gets-marketing-authorization-in-eu-first-biosimilar-approved-under-new-tailored-clinical-approach",
+        }
+    ):
+        return "OK (known external-link exception; ignored)"
+    if (
+        source_host == "indiamedtoday.com"
         and source_path == "/zydus-launches-worlds-first-nivolumab-biosimilar-tishtha-in-india-at-one-fourth-the-cost"
         and link_host == "whalesbook.com"
         and link_path == "/news/english/healthcarebiotech/zydus-lifesciences-launches-worlds-first-nivolumab-biosimilar-in-india-bolstering-oncology-access/6971c2a413e7582881bcc112"

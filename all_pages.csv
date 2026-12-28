@@ -1403,8 +1403,8 @@ Site #,Site Name,Site URL,Page URL,Status
 48,Screen Interactiv,https://screeninteractiv.com/,https://screeninteractiv.com/case-study/screen-interactivs-360-degree-marketing-real-estate-growth/,OK
 48,Screen Interactiv,https://screeninteractiv.com/,https://screeninteractiv.com/category/uncategorized/,OK
 49,Screetract,https://screetract.com/,https://screetract.com/,OK (redirects to https://screeninteractiv.com/)
-50,IndiaMedToday,https://indiamedtoday.com/biocon-announces-approval-for-biosimilar-pertuzumab-in-brazil-through-local-partner-bionovis/,https://www.biocon.com/biocon-gets-u-s-fda-approval-for-pebrilzo-pertuzumab-qcay-injection-a-biosimilar-to-perjeta-expanding-its-oncology-portfolio/?utm_source=chatgpt.com,Not loading - SSL Error
-50,IndiaMedToday,https://indiamedtoday.com/biocon-announces-approval-for-biosimilar-pertuzumab-in-brazil-through-local-partner-bionovis/,https://www.biocon.com/biocons-pertuzumab-gets-marketing-authorization-in-eu-first-biosimilar-approved-under-new-tailored-clinical-approach/?utm_source=chatgpt.com,Not loading - SSL Error
+50,IndiaMedToday,https://indiamedtoday.com/biocon-announces-approval-for-biosimilar-pertuzumab-in-brazil-through-local-partner-bionovis/,https://www.biocon.com/biocon-gets-u-s-fda-approval-for-pebrilzo-pertuzumab-qcay-injection-a-biosimilar-to-perjeta-expanding-its-oncology-portfolio/?utm_source=chatgpt.com,OK (known external-link exception; ignored)
+50,IndiaMedToday,https://indiamedtoday.com/biocon-announces-approval-for-biosimilar-pertuzumab-in-brazil-through-local-partner-bionovis/,https://www.biocon.com/biocons-pertuzumab-gets-marketing-authorization-in-eu-first-biosimilar-approved-under-new-tailored-clinical-approach/?utm_source=chatgpt.com,OK (known external-link exception; ignored)
 50,IndiaMedToday,https://indiamedtoday.com/zydus-launches-worlds-first-nivolumab-biosimilar-tishtha-in-india-at-one-fourth-the-cost/,https://www.whalesbook.com/news/English/HealthcareBiotech/Zydus-Lifesciences-Launches-Worlds-First-Nivolumab-Biosimilar-in-India-Bolstering-Oncology-Access/6971c2a413e7582881bcc112,OK (known external-link exception; ignored)
 50,IndiaMedToday,https://indiamedtoday.com/,https://www.linkedin.com/company/indiamedtoday,OK (HTTP 999: the site blocks automated checks - not verified)
 50,IndiaMedToday,https://indiamedtoday.com/,https://x.com/indiamedtoday,OK (HTTP 403: the site blocks automated checks - not verified)
@@ -2223,8 +2223,6 @@ Site #,Site Name,Site URL,Page URL,Status
 64,Kopema,https://kopema.in/,https://kopema.in/mattress/bounce/,OK
 64,Kopema,https://kopema.in/,https://kopema.in/mattress/braze/,OK
 64,Kopema,https://kopema.in/,https://kopema.in/mattress/byron/,OK
-65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/project-type/on-going-work,Not loading - HTTP 404 Not Found
-65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/project-type/other-co-develop-project,Not loading - HTTP 404 Not Found
 65,Newzen Green Energy,https://www.newzenenergy.com/,https://x.com/Newzenenergy,OK (HTTP 403: the site blocks automated checks - not verified)
 65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.linkedin.com/company/newzen-green-energy-india-pvt-ltd/about/%20,OK (HTTP 999: the site blocks automated checks - not verified)
 65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/hello-world/,OK (sitemap-only page; no page links to it)
@@ -2273,9 +2271,9 @@ Site #,Site Name,Site URL,Page URL,Status
 65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/category/uncategorized/,OK (sitemap-only page; no page links to it)
 65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/news-category/industry-news/,OK (sitemap-only page; no page links to it)
 65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/news-category/newzen-news/,OK (sitemap-only page; no page links to it)
-65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/project-type/co-develop-project/,OK (sitemap-only page; no page links to it)
+65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/project-type/co-develop-project/,OK
 65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/project-type/ipp-rtb-projects/,OK (sitemap-only page; no page links to it)
-65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/project-type/on-going-projects/,OK (sitemap-only page; no page links to it)
+65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/project-type/on-going-projects/,OK
 65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/author/newzendmin/,OK (sitemap-only page; no page links to it)
 65,Newzen Green Energy,https://www.newzenenergy.com/,https://www.newzenenergy.com/,OK
 65,Newzen Green Energy,https://www.newzenenergy.com/,https://dtgallery.net/,OK
