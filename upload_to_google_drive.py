@@ -357,25 +357,25 @@ def _sheet_screenshot_cell(site: dict) -> dict:
 
     screenshots = site.get("screenshots", [])
     numbered = number_screenshot_names(str(site["id"]), screenshots)
-    chip_runs = []
+    text_format_runs = []
     text = ""
     for screenshot, entry in zip(screenshots, numbered):
         label, value = entry.split(" ", 1)
         if text:
             text += "\n"
         text += f"{label} "
+        start_index = len(text)
+        text += value
         if isinstance(screenshot, dict) and value.startswith(("https://", "http://")):
-            chip_runs.append({
-                "startIndex": len(text),
-                "chip": {"richLinkProperties": {"uri": value}},
+            text_format_runs.append({
+                "startIndex": start_index,
+                "endIndex": len(text),
+                "format": {"link": {"uri": value}},
             })
-            text += "@"
-        else:
-            text += value
 
     cell = {"userEnteredValue": {"stringValue": text}}
-    if chip_runs:
-        cell["chipRuns"] = chip_runs
+    if text_format_runs:
+        cell["textFormatRuns"] = text_format_runs
     return cell
 
 
