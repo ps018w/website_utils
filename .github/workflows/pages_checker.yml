@@ -67,18 +67,13 @@ jobs:
 
       - name: Install Playwright Chromium
         run: playwright install chromium --with-deps
-      - name: Write Google Drive token
-        env:
-          GOOGLE_DRIVE_TOKEN: ${{ secrets.GOOGLE_DRIVE_TOKEN }}
-        run: |
-          printf '%s' "$GOOGLE_DRIVE_TOKEN" > token.json
 
       - name: Run pages checker
         id: run-pages-checker
         env:
-          EMAIL_USER:         ${{ secrets.EMAIL_USER }}
-          EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
-          GOOGLE_DRIVE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS_JSON }}
+          EMAIL_USER:             ${{ secrets.EMAIL_USER }}
+          EMAIL_APP_PASSWORD:     ${{ secrets.EMAIL_APP_PASSWORD }}
+          GOOGLE_DRIVE_TOKEN:     ${{ secrets.GOOGLE_DRIVE_TOKEN }}
           GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
           TZ: Asia/Kolkata
         run: |
@@ -102,33 +97,26 @@ jobs:
 
           if [ "${{ github.event.inputs.gdrive }}" = "true" ]; then
             GDRIVE_ENABLED=true
-          elif [ -n "$GOOGLE_DRIVE_CREDENTIALS_JSON" ] && [ -n "$GOOGLE_DRIVE_FOLDER_ID" ]; then
+          elif [ -n "$GOOGLE_DRIVE_TOKEN" ] && [ -n "$GOOGLE_DRIVE_FOLDER_ID" ]; then
             GDRIVE_ENABLED=true
           elif [ "${{ github.event_name }}" = "schedule" ] \
-            && { [ -n "$GOOGLE_DRIVE_CREDENTIALS_JSON" ] || [ -n "$GOOGLE_DRIVE_FOLDER_ID" ]; }; then
+            && { [ -n "$GOOGLE_DRIVE_TOKEN" ] || [ -n "$GOOGLE_DRIVE_FOLDER_ID" ]; }; then
             GDRIVE_ENABLED=true
           fi
 
           if [ "$GDRIVE_ENABLED" = "true" ]; then
-            if [ -z "$GOOGLE_DRIVE_CREDENTIALS_JSON" ]; then
-              echo "::error::Set the GOOGLE_DRIVE_CREDENTIALS_JSON repository secret to enable Drive uploads."
+            if [ -z "$GOOGLE_DRIVE_TOKEN" ]; then
+              echo "::error::Set the GOOGLE_DRIVE_TOKEN repository secret to enable Drive uploads."
               exit 1
             fi
-          fi
-
-          if [ "$GDRIVE_ENABLED" = "true" ]; then
             if [ -z "$GOOGLE_DRIVE_FOLDER_ID" ]; then
-              echo "::error::Set GOOGLE_DRIVE_FOLDER_ID to a Drive folder accessible to the service account."
+              echo "::error::Set GOOGLE_DRIVE_FOLDER_ID to your Google Drive folder ID."
               exit 1
             fi
             umask 077
-            CREDENTIALS_PATH="$RUNNER_TEMP/gdrive-service-account.json"
-            printf '%s' "$GOOGLE_DRIVE_CREDENTIALS_JSON" > "$CREDENTIALS_PATH"
-            export GOOGLE_DRIVE_CREDENTIALS="$CREDENTIALS_PATH"
-            if ! python -c 'import json,os,sys; sys.exit(0 if json.load(open(os.environ["GOOGLE_DRIVE_CREDENTIALS"], encoding="utf-8")).get("type") == "service_account" else 1)'; then
-              echo "::error::GOOGLE_DRIVE_CREDENTIALS_JSON must contain a Google service-account JSON key."
-              exit 1
-            fi
+            TOKEN_PATH="$RUNNER_TEMP/gdrive-token.json"
+            printf '%s' "$GOOGLE_DRIVE_TOKEN" > "$TOKEN_PATH"
+            export GOOGLE_DRIVE_TOKEN="$TOKEN_PATH"
             ARGS="$ARGS --gdrive --withsnapshot"
             INLINE_SNAPSHOTS=true
           elif [ "${{ github.event.inputs.withsnapshot }}" = "true" ]; then
