@@ -1345,6 +1345,7 @@ async def amain(args: argparse.Namespace) -> int:
         return await _capture_issue_screenshots(
             args.issues_input, args.timeout, args.concurrency,
             args.headless.lower() not in ("false", "no", "0"),
+            args.allow_screenshot_failures,
         )
 
     # --- e-mail settings (resolved early so --test-email can exit before crawling) -
@@ -1663,6 +1664,7 @@ def _find_issues_csv(input_path: str | None) -> Path | None:
 
 async def _capture_issue_screenshots(
     input_path: str | None, timeout_seconds: int, concurrency: int, headless: bool,
+    allow_screenshot_failures: bool = False,
 ) -> int:
     csv_path = _find_issues_csv(input_path)
     if csv_path is None or not csv_path.exists():
@@ -1794,7 +1796,11 @@ async def _capture_issue_screenshots(
 
     log.info("Issue screenshots: %d captured, %d failed | %s",
              completed[0], failed[0], screenshots_dir)
-    return 2 if failed[0] else 0
+    return _issue_screenshot_exit_code(failed[0], allow_screenshot_failures)
+
+
+def _issue_screenshot_exit_code(failed: int, allow_failures: bool) -> int:
+    return 2 if failed and not allow_failures else 0
 
 
 # ---------------------------------------------------------------------------
@@ -2256,6 +2262,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--issues-input",
         help="Pages-checker issue CSV (default: newest check_issues CSV in reports/ or this folder)",
+    )
+    p.add_argument(
+        "--allow-screenshot-failures", action="store_true",
+        help="Exit successfully if some issue screenshots cannot be captured",
     )
     p.add_argument("--site", nargs="*", help="Only check these site numbers")
     p.add_argument(
