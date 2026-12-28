@@ -37,7 +37,9 @@ external-link issues, the screenshot is taken on the page containing the link
 (`Found On`); otherwise it is taken on the issue URL. Use
 `--issues-input path\to\check_issues.csv` to select a specific report.
 The pages-checker email table includes a blank Screenshot column for manually
-adding uploaded links.
+adding uploaded links. In the GitHub Actions workflow, screenshot capture is
+best-effort: pages that time out are logged as failures, while successfully
+captured screenshots and the checker reports are still uploaded.
 
 To capture screenshots during the same Pages Checker run, use:
 
@@ -168,6 +170,42 @@ To upload today's `SNN Estates_issue1_proof.png` from
 ```powershell
 python upload_to_google_drive.py --credentials credentials.json
 ```
+
+To capture screenshots during a Pages Checker run, upload them to Drive, and
+include shareable Drive links in the email:
+
+```powershell
+python pages_checker.py --withsnapshot --gdrive --email
+```
+
+`--gdrive` requires `--withsnapshot` and `--email`. It uploads each captured
+image, grants anyone-with-the-link viewer access, and uses the Drive URL in the
+email instead of the local filename. Images are placed under a `YYYY-MM-DD`
+folder inside the configured Drive folder. Managed date folders older than
+15 days are moved to Drive trash; other folders are left untouched. For
+inline snapshots, each site's images are uploaded immediately after that site's
+capture, before the checker continues to build the final email. Drive image
+names are prefixed per site and issue (`1.1_` for the issue screenshot,
+`1.2_` for its proof, then `2.1_` / `2.2_` for the next issue); issue and
+screenshot numbering restarts for each website. The run also creates a
+Google Sheet in the configured parent Drive folder, with a dated tab for each
+run. It reuses the same spreadsheet each day, keeps tabs from the last 15 days,
+and removes older dated tabs. Screenshot folders also remain for 15 days so
+their chips continue working while the corresponding tabs are kept. The sheet
+has a Drive file smart chip for each screenshot and its link is added to the
+email. It is shared as a viewer with the configured email recipients;
+screenshot files retain their anyone-with-the-link viewer setting. Enable the
+Google Sheets API in the Google Cloud project used by the Drive credentials.
+The sheet contains only the
+`#`, `Website Name`, `Website URL`, `Status`, `Issue`, `Description`, and
+`Issue Screenshot` columns. `Issue` is a brief issue count; `Description`
+contains the full numbered issue details. For
+scheduled GitHub Actions runs, add
+`GOOGLE_DRIVE_CREDENTIALS_JSON` as a repository secret containing a Google
+service-account JSON key, and `GOOGLE_DRIVE_FOLDER_ID` to a destination folder
+accessible to that account. Scheduled runs use Drive uploads when both values
+are present. Manual runs have an optional **Upload snapshots to Google Drive**
+checkbox, which also enables email and inline snapshot capture.
 
 Set `GOOGLE_DRIVE_FOLDER_ID` to upload into a specific Drive folder, or pass
 `--folder-id`. For OAuth desktop credentials, the first run opens a browser and
