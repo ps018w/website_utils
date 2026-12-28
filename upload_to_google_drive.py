@@ -7,7 +7,6 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-
 DEFAULT_FILE = (
     Path("reports/issue_screenshots")
     / datetime.now().strftime("%Y-%m-%d")
@@ -78,6 +77,7 @@ def build_service(
 ):
     try:
         from google.oauth2 import service_account
+        from google.oauth2.credentials import Credentials
         from google_auth_oauthlib.flow import InstalledAppFlow
         from google.auth.transport.requests import Request
         from googleapiclient.discovery import build
@@ -87,14 +87,26 @@ def build_service(
             "`pip install -r requirements.txt`."
         ) from exc
 
+    import json
+
+    token_path = token_path.resolve()
     credentials_path = credentials_path.resolve()
+
+    # 1. If a valid OAuth token.json exists (e.g. from GitHub Actions secret), use it first
+    if token_path.is_file():
+        credentials = Credentials.from_authorized_user_file(str(token_path))
+        if not credentials.valid and credentials.expired and credentials.refresh_token:
+            credentials.refresh(Request())
+            token_path.write_text(credentials.to_json(), encoding="utf-8")
+        if credentials.valid:
+            return build(api_name, api_version, credentials=credentials)
+
+    # 2. Otherwise fall back to credentials.json (service account or local OAuth login)
     if not credentials_path.is_file():
         raise FileNotFoundError(
             f"Credential file not found: {credentials_path}\n"
             "Set --credentials or GOOGLE_DRIVE_CREDENTIALS."
         )
-
-    import json
 
     with credentials_path.open("r", encoding="utf-8") as credentials_file:
         credential_data = json.load(credentials_file)
@@ -105,18 +117,11 @@ def build_service(
             scopes=SCOPES,
         )
     else:
-        from google.oauth2.credentials import Credentials
-
         credentials = None
-        token_path = token_path.resolve()
         if token_path.is_file():
-            credentials = Credentials.from_authorized_user_file(
-                str(token_path),
-            )
-
+            credentials = Credentials.from_authorized_user_file(str(token_path))
         if credentials and not credentials.has_scopes(SCOPES):
             credentials = None
-
         if not credentials or not credentials.valid:
             if credentials and credentials.expired and credentials.refresh_token:
                 credentials.refresh(Request())
