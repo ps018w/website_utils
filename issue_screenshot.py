@@ -75,13 +75,30 @@ def _issue_image_path(output_dir: Path, site_name: str, issue_number: int) -> Pa
     return output_dir / site_dir / f"{site_dir}_issue{issue_number}.png"
 
 
+def screenshot_number(name: str) -> tuple[int, int] | None:
+    match = re.search(r"_issue(\d+)(?:_(proof))?\.png$", Path(name).name, re.IGNORECASE)
+    if not match:
+        return None
+    return int(match.group(1)), 2 if match.group(2) else 1
+
+
 def number_screenshot_names(
-    site_id: str, names: list[str], start: int = 1,
+    _site_id: str, names: list[str | dict], start: int = 1,
 ) -> list[str]:
-    return [
-        f"{site_id}.{index} {name}"
-        for index, name in enumerate(names, start=start)
-    ]
+    numbered = []
+    fallback_issue = start
+    for item in names:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "")
+            value = str(item.get("value") or name)
+        else:
+            name = value = str(item)
+        number = screenshot_number(name)
+        if number is None:
+            number = (fallback_issue, 1)
+            fallback_issue += 1
+        numbered.append(f"{number[0]}.{number[1]} {value}")
+    return numbered
 
 
 def _http_url(value: str) -> bool:
@@ -725,7 +742,6 @@ async def main(args: argparse.Namespace) -> int:
     jobs = []
     report_rows = []
     row_range = args.rows
-    issue_number = 0
     for row_number, row in enumerate(rows, start=1):
         selected = row_range is None or row_range[0] <= row_number <= row_range[1]
         issue_url = (row.get("URL") or "").strip()
@@ -740,7 +756,6 @@ async def main(args: argparse.Namespace) -> int:
         site_issue_number = counts[site_slug]
         if not selected:
             continue
-        issue_number += 1
         image_path = _issue_image_path(output_dir, site_name, site_issue_number)
 
         found_on = (row.get("Found On") or "").strip()
@@ -748,7 +763,7 @@ async def main(args: argparse.Namespace) -> int:
         proof_path = _proof_image_path(image_path) if target_url != issue_url else None
         jobs.append((target_url, issue_url, image_path, proof_path, site_name))
         report_rows.append({
-            "#": str(issue_number),
+            "#": str(site_issue_number),
             "Site #": (row.get("Site #") or "").strip(),
             "Website Name": site_name,
             "Website URL": (row.get("Website URL") or "").strip(),

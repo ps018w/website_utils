@@ -244,11 +244,9 @@ def summarize(items, results, sites, skipped_sm, state_prev):
             desc += f"; {p['unverified']} link{'s' if p['unverified'] != 1 else ''} block automated checks (not verified)"
         out.append({"id": sid, "name": s["name"], "website": s["url"], "status": "Not OK" if bullets else "OK",
                     "bullets": bullets, "desc": desc, "n_issues": len(bullets), "screenshots": []})
-    issue_number = 0
     for r in out:
         numbered = []
-        for bullet in r["bullets"]:
-            issue_number += 1
+        for issue_number, bullet in enumerate(r["bullets"], start=1):
             numbered.append(f"{issue_number} - {bullet}")
         r["bullets"] = numbered
         r["n_issues"] = len(numbered)
@@ -258,6 +256,13 @@ def summarize(items, results, sites, skipped_sm, state_prev):
 def render_email(summary, head, attach_names):
     esc = html_lib.escape
     from issue_screenshot import number_screenshot_names
+
+    def header_html(line):
+        prefix = "Google Sheets report: "
+        if line.startswith(prefix):
+            url = line[len(prefix):]
+            return f"{prefix}<a href='{esc(url)}'>{esc(url)}</a>"
+        return esc(line)
 
     text = list(head) + [""]
     for r in summary:
@@ -295,9 +300,16 @@ def render_email(summary, head, attach_names):
         screenshot_names = number_screenshot_names(
             str(r["id"]), r.get("screenshots", []),
         )
-        screenshot_items = "".join(
-            f"<li>{esc(name)}</li>" for name in screenshot_names
-        )
+        screenshot_items = ""
+        for numbered_name in screenshot_names:
+            number, value = numbered_name.split(" ", 1)
+            if value.startswith(("http://", "https://")):
+                screenshot_items += (
+                    f"<li>{esc(number)} "
+                    f"<a href='{esc(value)}'>{esc(value)}</a></li>"
+                )
+            else:
+                screenshot_items += f"<li>{esc(numbered_name)}</li>"
         screenshot_cell = (
             f"<td data-screenshot-site='{esc(r['id'])}' style='{td}'>"
             f"<ul style='margin:0;padding-left:18px;list-style:none'>{screenshot_items}</ul></td>"
@@ -308,7 +320,7 @@ def render_email(summary, head, attach_names):
                     f"<td style='{td};background:{color};font-weight:bold;text-align:center;white-space:nowrap'>{r['status']}</td>"
                     f"<td style='{td}'>{issue}</td>{screenshot_cell}</tr>")
     html = ("<html><body style='font-family:Calibri,Arial,sans-serif;font-size:14px'>"
-            + "".join(f"<p style='margin:2px 0'>{esc(h)}</p>" for h in head)
+            + "".join(f"<p style='margin:2px 0'>{header_html(h)}</p>" for h in head)
             + "<br><table style='border-collapse:collapse;font-size:13px'>"
               f"<tr><th style='{th}'>#</th><th style='{th}'>Website Name</th><th style='{th}'>Website URL</th>"
               f"<th style='{th}'>Status</th><th style='{th}'>Issue</th><th style='{th}'>Screenshot</th>"
@@ -555,8 +567,45 @@ async def amain(args):
                     capture_status, captured_paths = await capture_issue_rows(
                         iss_rows, snapshot_dir, counts=snapshot_counts,
                     )
-                snapshot_paths.extend(captured_paths)
-                snapshots_by_site[sid] = [path.name for path in captured_paths]
+                    snapshot_paths.extend(captured_paths)
+                    if args.gdrive and captured_paths:
+                        from upload_to_google_drive import upload_files
+
+                        from issue_screenshot import screenshot_number
+
+                        drive_names = {}
+                        for path in captured_paths:
+                            number = screenshot_number(path.name)
+                            if number is None:
+                                raise RuntimeError(
+                                    f"Cannot assign a per-issue number to screenshot {path.name}"
+                                )
+                            drive_names[path.resolve()] = f"{number[0]}.{number[1]}_{path.name}"
+
+                        try:
+                            uploaded = await asyncio.to_thread(
+                                upload_files,
+                                captured_paths,
+                                anyone_with_link=True,
+                                file_names=drive_names,
+                                today=day,
+                            )
+                        except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                            raise RuntimeError(
+                                f"Google Drive screenshot upload failed for site #{sid}; "
+                                f"email was not sent: {exc}"
+                            ) from exc
+                        snapshots_by_site[sid] = [
+                            {
+                                "name": path.name,
+                                "value": uploaded[path.resolve()]["webViewLink"],
+                            }
+                            for path in captured_paths
+                        ]
+                        log.info("Uploaded %d screenshots to Google Drive for site #%s",
+                                 len(captured_paths), sid)
+                    else:
+                        snapshots_by_site[sid] = [path.name for path in captured_paths]
                 if capture_status:
                     log.error("Some issue screenshots failed for site #%s (%s)", sid, its[0]["name"])
             finished[0] += 1
@@ -661,6 +710,23 @@ async def amain(args):
         attachments = [p_iss, p_res, zip_path]
         if snapshot_zip_path is not None:
             attachments.insert(0, snapshot_zip_path)
+        if args.gdrive:
+            from upload_to_google_drive import create_report_sheet
+
+            try:
+                sheet_url = await asyncio.to_thread(
+                    create_report_sheet,
+                    summary,
+                    head,
+                    [path.name for path in attachments],
+                    recipients=es["to"],
+                    today=day,
+                )
+            except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"Google Sheets report creation failed; email was not sent: {exc}"
+                ) from exc
+            head.append(f"Google Sheets report: {sheet_url}")
         text_body, html_body = render_email(summary, head, [p.name for p in attachments])
         subject = (f"{'[TEST] ' if args.site else ''}Website check {day}: {n_ok}/{len(summary)} sites OK"
                    + (f", {n_bad} Not OK" if n_bad else ""))
@@ -701,6 +767,8 @@ def main():
     ap.add_argument("--no-external", action="store_true", help="test only the pages of the sites")
     ap.add_argument("--withsnapshot", action="store_true",
                     help="capture issue screenshots as each site finishes checking")
+    ap.add_argument("--gdrive", action="store_true",
+                    help="upload captured screenshots to Google Drive and include their links in the email")
     ap.add_argument("--recheck-wait", type=int, default=45, metavar="SEC",
                     help="seconds to wait before re-testing temporary failures (-1 = do not re-test; default 45)")
     ap.add_argument("--email", action="store_true", help="e-mail the result table + issues CSV (default: OFF)")
@@ -708,6 +776,10 @@ def main():
     ap.add_argument("--email-debug", action="store_true")
     pl.load_env_file(ROOT / "config.env")
     args = ap.parse_args()
+    if args.gdrive and not args.withsnapshot:
+        ap.error("--gdrive requires --withsnapshot")
+    if args.gdrive and not args.email:
+        ap.error("--gdrive requires --email")
     asyncio.run(amain(args))
 
 

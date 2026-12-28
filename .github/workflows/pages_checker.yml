@@ -33,10 +33,15 @@ on:
         type: boolean
         default: false
       withsnapshot:
-        description: 'Capture issue screenshots while checking and include their names in the email.'
+        description: 'Capture issue screenshots while checking and include them in the email.'
         required: false
         type: boolean
         default: true
+      gdrive:
+        description: 'Upload snapshots to Google Drive and include shareable image links in the email.'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   check:
@@ -64,14 +69,21 @@ jobs:
         run: playwright install chromium --with-deps
 
       - name: Run pages checker
+        id: run-pages-checker
         env:
           EMAIL_USER:         ${{ secrets.EMAIL_USER }}
           EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
+          GOOGLE_DRIVE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS_JSON }}
+          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
           TZ: Asia/Kolkata
         run: |
           ARGS="--engine chromium"
+          INLINE_SNAPSHOTS=false
+          GDRIVE_ENABLED=false
           # scheduled runs always send email; manual runs use the checkbox
-          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event.inputs.email }}" = "true" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ] \
+            || [ "${{ github.event.inputs.email }}" = "true" ] \
+            || [ "${{ github.event.inputs.gdrive }}" = "true" ]; then
             ARGS="$ARGS --email"
           fi
           # HTTP mode: on by default; uncheck the box to use a real browser
@@ -82,12 +94,49 @@ jobs:
           [ -n "$SITE" ] && ARGS="$ARGS --site $SITE"
           [ "${{ github.event.inputs.fast }}"   = "true" ] && ARGS="$ARGS --fast"
           [ "${{ github.event.inputs.gentle }}" = "true" ] && ARGS="$ARGS --gentle"
-          [ "${{ github.event.inputs.withsnapshot }}" = "true" ] && ARGS="$ARGS --withsnapshot"
+
+          if [ "${{ github.event.inputs.gdrive }}" = "true" ]; then
+            GDRIVE_ENABLED=true
+          elif [ -n "$GOOGLE_DRIVE_CREDENTIALS_JSON" ] && [ -n "$GOOGLE_DRIVE_FOLDER_ID" ]; then
+            GDRIVE_ENABLED=true
+          elif [ "${{ github.event_name }}" = "schedule" ] \
+            && { [ -n "$GOOGLE_DRIVE_CREDENTIALS_JSON" ] || [ -n "$GOOGLE_DRIVE_FOLDER_ID" ]; }; then
+            GDRIVE_ENABLED=true
+          fi
+
+          if [ "$GDRIVE_ENABLED" = "true" ]; then
+            if [ -z "$GOOGLE_DRIVE_CREDENTIALS_JSON" ]; then
+              echo "::error::Set the GOOGLE_DRIVE_CREDENTIALS_JSON repository secret to enable Drive uploads."
+              exit 1
+            fi
+          fi
+
+          if [ "$GDRIVE_ENABLED" = "true" ]; then
+            if [ -z "$GOOGLE_DRIVE_FOLDER_ID" ]; then
+              echo "::error::Set GOOGLE_DRIVE_FOLDER_ID to a Drive folder accessible to the service account."
+              exit 1
+            fi
+            umask 077
+            CREDENTIALS_PATH="$RUNNER_TEMP/gdrive-service-account.json"
+            printf '%s' "$GOOGLE_DRIVE_CREDENTIALS_JSON" > "$CREDENTIALS_PATH"
+            export GOOGLE_DRIVE_CREDENTIALS="$CREDENTIALS_PATH"
+            if ! python -c 'import json,os,sys; sys.exit(0 if json.load(open(os.environ["GOOGLE_DRIVE_CREDENTIALS"], encoding="utf-8")).get("type") == "service_account" else 1)'; then
+              echo "::error::GOOGLE_DRIVE_CREDENTIALS_JSON must contain a Google service-account JSON key."
+              exit 1
+            fi
+            ARGS="$ARGS --gdrive --withsnapshot"
+            INLINE_SNAPSHOTS=true
+          elif [ "${{ github.event.inputs.withsnapshot }}" = "true" ]; then
+            ARGS="$ARGS --withsnapshot"
+            INLINE_SNAPSHOTS=true
+          fi
+
+          echo "inline_snapshots=$INLINE_SNAPSHOTS" >> "$GITHUB_OUTPUT"
           echo "Running: python pages_checker.py $ARGS"
           python pages_checker.py $ARGS
 
       - name: Capture issue screenshots
-        if: github.event_name == 'schedule' || github.event.inputs.withsnapshot != 'true'
+        if: steps.run-pages-checker.outputs.inline_snapshots != 'true'
         env:
           TZ: Asia/Kolkata
         run: |

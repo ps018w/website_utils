@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 
 import argparse
+import logging
 import os
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 
@@ -13,7 +14,15 @@ DEFAULT_FILE = (
     / "SNN Estates"
     / "SNN Estates_issue1_proof.png"
 )
-SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+SCOPES = [
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/spreadsheets",
+]
+FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+SPREADSHEET_MIME_TYPE = "application/vnd.google-apps.spreadsheet"
+SNAPSHOT_FOLDER_PROPERTY = "website_utils_snapshot_folder"
+SNAPSHOT_FOLDER_MARKER = "pages_checker"
+log = logging.getLogger(__name__)
 
 
 def parse_args() -> argparse.Namespace:
@@ -49,6 +58,11 @@ def parse_args() -> argparse.Namespace:
         help="Optional name to use in Google Drive",
     )
     parser.add_argument(
+        "--anyone-with-link",
+        action="store_true",
+        help="Allow anyone with the link to view the uploaded file",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate the local file and options without uploading",
@@ -56,7 +70,12 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def build_service(credentials_path: Path, token_path: Path):
+def build_service(
+    credentials_path: Path,
+    token_path: Path,
+    api_name: str = "drive",
+    api_version: str = "v3",
+):
     try:
         from google.oauth2 import service_account
         from google_auth_oauthlib.flow import InstalledAppFlow
@@ -93,8 +112,10 @@ def build_service(credentials_path: Path, token_path: Path):
         if token_path.is_file():
             credentials = Credentials.from_authorized_user_file(
                 str(token_path),
-                SCOPES,
             )
+
+        if credentials and not credentials.has_scopes(SCOPES):
+            credentials = None
 
         if not credentials or not credentials.valid:
             if credentials and credentials.expired and credentials.refresh_token:
@@ -111,18 +132,19 @@ def build_service(credentials_path: Path, token_path: Path):
             token_path.parent.mkdir(parents=True, exist_ok=True)
             token_path.write_text(credentials.to_json(), encoding="utf-8")
 
-    return build("drive", "v3", credentials=credentials)
+    return build(api_name, api_version, credentials=credentials)
 
 
-def upload_file(
+def _upload_with_service(
+    drive,
     file_path: Path,
-    credentials_path: Path,
-    token_path: Path,
     folder_id: str | None,
     name: str | None,
+    anyone_with_link: bool,
 ):
     try:
         import mimetypes
+        from googleapiclient.errors import HttpError
         from googleapiclient.http import MediaFileUpload
     except ImportError as exc:
         raise RuntimeError(
@@ -134,7 +156,6 @@ def upload_file(
     if not file_path.is_file():
         raise FileNotFoundError(f"Upload file not found: {file_path}")
 
-    drive = build_service(credentials_path, token_path)
     metadata = {"name": name or file_path.name}
     if folder_id:
         metadata["parents"] = [folder_id]
@@ -145,16 +166,411 @@ def upload_file(
         mimetype=mime_type,
         resumable=True,
     )
-    uploaded = (
-        drive.files()
-        .create(
-            body=metadata,
-            media_body=media,
-            fields="id,name,webViewLink",
+    try:
+        uploaded = (
+            drive.files()
+            .create(
+                body=metadata,
+                media_body=media,
+                fields="id,name,webViewLink",
+                supportsAllDrives=True,
+            )
+            .execute()
         )
-        .execute()
-    )
+        if anyone_with_link:
+            drive.permissions().create(
+                fileId=uploaded["id"],
+                body={"type": "anyone", "role": "reader"},
+                fields="id",
+                supportsAllDrives=True,
+            ).execute()
+    except HttpError as exc:
+        raise RuntimeError(
+            f"Google Drive upload or sharing failed for {file_path.name}: {exc}"
+        ) from exc
+
+    if not uploaded.get("webViewLink"):
+        uploaded["webViewLink"] = f"https://drive.google.com/file/d/{uploaded['id']}/view"
     return uploaded
+
+
+def upload_file(
+    file_path: Path,
+    credentials_path: Path,
+    token_path: Path,
+    folder_id: str | None,
+    name: str | None,
+    anyone_with_link: bool = False,
+):
+    file_path = file_path.resolve()
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Upload file not found: {file_path}")
+    drive = build_service(credentials_path, token_path)
+    return _upload_with_service(drive, file_path, folder_id, name, anyone_with_link)
+
+
+def prepare_snapshot_folder(
+    drive,
+    parent_folder_id: str | None,
+    today: str | None = None,
+    retention_days: int = 7,
+) -> tuple[str, int]:
+    from googleapiclient.errors import HttpError
+
+    current_date = date.fromisoformat(today) if today else datetime.now().date()
+    cutoff = current_date - timedelta(days=retention_days)
+    parent_query = f"'{parent_folder_id}' in parents" if parent_folder_id else "'root' in parents"
+    query = (
+        f"{parent_query} and mimeType='{FOLDER_MIME_TYPE}' and trashed=false"
+    )
+    folders = []
+    page_token = None
+    try:
+        while True:
+            response = (
+                drive.files()
+                .list(
+                    q=query,
+                    fields="nextPageToken,files(id,name,appProperties)",
+                    pageSize=1000,
+                    pageToken=page_token,
+                    corpora="allDrives",
+                    includeItemsFromAllDrives=True,
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            folders.extend(response.get("files", []))
+            page_token = response.get("nextPageToken")
+            if not page_token:
+                break
+
+        today_folders = []
+        old_folders = []
+        for folder in folders:
+            properties = folder.get("appProperties") or {}
+            if properties.get(SNAPSHOT_FOLDER_PROPERTY) != SNAPSHOT_FOLDER_MARKER:
+                continue
+            try:
+                folder_date = date.fromisoformat(str(folder.get("name") or ""))
+            except ValueError:
+                continue
+            if folder_date < cutoff:
+                old_folders.append(folder)
+            elif folder_date == current_date:
+                today_folders.append(folder)
+
+        if len(today_folders) > 1:
+            raise RuntimeError(
+                f"Multiple managed Google Drive folders exist for {current_date.isoformat()}."
+            )
+
+        for folder in old_folders:
+            drive.files().update(
+                fileId=folder["id"],
+                body={"trashed": True},
+                fields="id,trashed",
+                supportsAllDrives=True,
+            ).execute()
+
+        if today_folders:
+            folder_id = today_folders[0]["id"]
+            log.info("Using Google Drive snapshot folder %s (%s)", current_date, folder_id)
+            return folder_id, len(old_folders)
+
+        metadata = {
+            "name": current_date.isoformat(),
+            "mimeType": FOLDER_MIME_TYPE,
+            "appProperties": {SNAPSHOT_FOLDER_PROPERTY: SNAPSHOT_FOLDER_MARKER},
+        }
+        if parent_folder_id:
+            metadata["parents"] = [parent_folder_id]
+        created = (
+            drive.files()
+            .create(body=metadata, fields="id,name", supportsAllDrives=True)
+            .execute()
+        )
+    except HttpError as exc:
+        raise RuntimeError(f"Google Drive snapshot-folder operation failed: {exc}") from exc
+
+    if not created.get("id"):
+        raise RuntimeError("Google Drive did not return an ID for the snapshot folder.")
+    log.info("Created Google Drive snapshot folder %s (%s)", current_date, created["id"])
+    return created["id"], len(old_folders)
+
+
+def upload_files(
+    file_paths: list[Path],
+    credentials_path: Path | None = None,
+    token_path: Path | None = None,
+    folder_id: str | None = None,
+    anyone_with_link: bool = False,
+    name_prefix: str = "",
+    file_names: dict[Path, str] | None = None,
+    today: str | None = None,
+) -> dict[Path, dict]:
+    credentials_path = credentials_path or Path(
+        os.environ.get("GOOGLE_DRIVE_CREDENTIALS", "credentials.json")
+    )
+    token_path = token_path or Path(os.environ.get("GOOGLE_DRIVE_TOKEN", "token.json"))
+    folder_id = folder_id or os.environ.get("GOOGLE_DRIVE_FOLDER_ID")
+    resolved_paths = [path.resolve() for path in file_paths]
+    for path in resolved_paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Upload file not found: {path}")
+
+    drive = build_service(credentials_path, token_path)
+    snapshot_folder_id, old_folder_count = prepare_snapshot_folder(
+        drive, folder_id, today=today, retention_days=7,
+    )
+    if old_folder_count:
+        log.info("Moved %d Google Drive snapshot folder(s) older than 7 days to trash", old_folder_count)
+
+    uploaded = {}
+    for path in resolved_paths:
+        uploaded[path] = _upload_with_service(
+            drive, path, snapshot_folder_id,
+            (file_names or {}).get(path, f"{name_prefix}{path.name}"),
+            anyone_with_link,
+        )
+    return uploaded
+
+
+def _sheet_screenshot_cell(site: dict) -> dict:
+    from issue_screenshot import number_screenshot_names
+
+    screenshots = site.get("screenshots", [])
+    numbered = number_screenshot_names(str(site["id"]), screenshots)
+    chip_runs = []
+    text = ""
+    for screenshot, entry in zip(screenshots, numbered):
+        label, value = entry.split(" ", 1)
+        if text:
+            text += "\n"
+        text += f"{label} "
+        if isinstance(screenshot, dict) and value.startswith(("https://", "http://")):
+            chip_runs.append({
+                "startIndex": len(text),
+                "chip": {"richLinkProperties": {"uri": value}},
+            })
+            text += "@"
+        else:
+            text += value
+
+    cell = {"userEnteredValue": {"stringValue": text}}
+    if chip_runs:
+        cell["chipRuns"] = chip_runs
+    return cell
+
+
+def _sheet_rows(summary: list[dict], head: list[str], attachment_names: list[str]) -> list[dict]:
+    rows = [{"values": [{"userEnteredValue": {"stringValue": line}}]} for line in head]
+    rows.append({"values": [{}]})
+    header = ["#", "Website Name", "Website URL", "Status", "Issue", "Screenshot"]
+    rows.append({
+        "values": [{"userEnteredValue": {"stringValue": value}} for value in header],
+    })
+
+    for site in summary:
+        website = str(site["website"])
+        rows.append({
+            "values": [
+                {"userEnteredValue": {"stringValue": str(site["id"])}},
+                {"userEnteredValue": {"stringValue": str(site["name"])}},
+                {
+                    "userEnteredValue": {"stringValue": website},
+                    "textFormatRuns": [
+                        {"startIndex": 0, "format": {"link": {"uri": website}}},
+                    ],
+                },
+                {"userEnteredValue": {"stringValue": str(site["status"])}},
+                {"userEnteredValue": {"stringValue": "\n".join(site["bullets"])}},
+                _sheet_screenshot_cell(site),
+            ],
+        })
+
+    rows.append({"values": [{}]})
+    rows.append({
+        "values": [{
+            "userEnteredValue": {
+                "stringValue": "All issues are in the attached CSV: "
+                + ", ".join(attachment_names),
+            },
+        }],
+    })
+    return rows
+
+
+def create_report_sheet(
+    summary: list[dict],
+    head: list[str],
+    attachment_names: list[str],
+    recipients: list[str],
+    today: str | None = None,
+    credentials_path: Path | None = None,
+    token_path: Path | None = None,
+    folder_id: str | None = None,
+) -> str:
+    recipient_addresses = list(dict.fromkeys(
+        address.strip() for address in recipients if address.strip()
+    ))
+    if not recipient_addresses:
+        raise ValueError("At least one email recipient is required to share the report sheet.")
+
+    try:
+        from googleapiclient.errors import HttpError
+    except ImportError as exc:
+        raise RuntimeError(
+            "Google Sheets dependencies are missing. Install them with "
+            "`pip install -r requirements.txt`."
+        ) from exc
+
+    credentials_path = credentials_path or Path(
+        os.environ.get("GOOGLE_DRIVE_CREDENTIALS", "credentials.json")
+    )
+    token_path = token_path or Path(os.environ.get("GOOGLE_DRIVE_TOKEN", "token.json"))
+    folder_id = folder_id or os.environ.get("GOOGLE_DRIVE_FOLDER_ID")
+    try:
+        drive = build_service(credentials_path, token_path)
+        dated_folder_id, old_folder_count = prepare_snapshot_folder(
+            drive, folder_id, today=today, retention_days=7,
+        )
+        if old_folder_count:
+            log.info(
+                "Moved %d Google Drive snapshot folder(s) older than 7 days to trash",
+                old_folder_count,
+            )
+
+        current_date = date.fromisoformat(today) if today else datetime.now().date()
+        title = f"Website check {current_date.isoformat()} {datetime.now():%H%M%S}"
+        created = (
+            drive.files()
+            .create(
+                body={
+                    "name": title,
+                    "mimeType": SPREADSHEET_MIME_TYPE,
+                    "parents": [dated_folder_id],
+                },
+                fields="id,webViewLink",
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
+        spreadsheet_id = created.get("id")
+        if not spreadsheet_id:
+            raise RuntimeError("Google Drive did not return an ID for the report spreadsheet.")
+
+        for address in recipient_addresses:
+            drive.permissions().create(
+                fileId=spreadsheet_id,
+                body={
+                    "type": "user",
+                    "role": "reader",
+                    "emailAddress": address,
+                },
+                fields="id",
+                sendNotificationEmail=False,
+                supportsAllDrives=True,
+            ).execute()
+
+        sheets = build_service(
+            credentials_path, token_path, api_name="sheets", api_version="v4",
+        )
+        spreadsheet = (
+            sheets.spreadsheets()
+            .get(spreadsheetId=spreadsheet_id, fields="sheets(properties(sheetId))")
+            .execute()
+        )
+        sheet_id = spreadsheet["sheets"][0]["properties"]["sheetId"]
+        report_rows = _sheet_rows(summary, head, attachment_names)
+        header_row = len(head) + 1
+        end_row = len(report_rows) - 2
+        requests = [
+            {
+                "updateCells": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": 0,
+                        "startColumnIndex": 0,
+                    },
+                    "rows": report_rows,
+                    "fields": "userEnteredValue,chipRuns,textFormatRuns",
+                },
+            },
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": header_row,
+                        "endRowIndex": header_row + 1,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": 6,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "backgroundColor": {
+                                "red": 0.122,
+                                "green": 0.306,
+                                "blue": 0.471,
+                            },
+                            "textFormat": {
+                                "foregroundColor": {
+                                    "red": 1,
+                                    "green": 1,
+                                    "blue": 1,
+                                },
+                                "bold": True,
+                            },
+                            "verticalAlignment": "MIDDLE",
+                        },
+                    },
+                    "fields": "userEnteredFormat",
+                },
+            },
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": header_row + 1,
+                        "endRowIndex": max(header_row + 1, end_row),
+                        "startColumnIndex": 0,
+                        "endColumnIndex": 6,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "verticalAlignment": "TOP",
+                            "wrapStrategy": "WRAP",
+                        },
+                    },
+                    "fields": "userEnteredFormat",
+                },
+            },
+        ]
+        for column, width in enumerate((55, 210, 300, 100, 560, 300)):
+            requests.append({
+                "updateDimensionProperties": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "dimension": "COLUMNS",
+                        "startIndex": column,
+                        "endIndex": column + 1,
+                    },
+                    "properties": {"pixelSize": width},
+                    "fields": "pixelSize",
+                },
+            })
+        sheets.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={"requests": requests},
+        ).execute()
+    except HttpError as exc:
+        raise RuntimeError(f"Google Sheets report creation failed: {exc}") from exc
+
+    sheet_url = created.get("webViewLink")
+    if not sheet_url:
+        sheet_url = f"https://docs.google.com/spreadsheets/d/{spreadsheet_id}/edit"
+    log.info("Created Google Sheets report: %s", sheet_url)
+    return sheet_url
 
 
 def main() -> int:
@@ -184,6 +600,7 @@ def main() -> int:
             args.token,
             args.folder_id,
             args.name,
+            args.anyone_with_link,
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
