@@ -25,6 +25,7 @@ from issue_screenshot import (
     save_image_with_url,
 )
 from pages_checker import render_email
+from upload_to_google_drive import _sheet_screenshot_cell
 from website_checker import (
     _PAGE_AUDIT_JS,
     _annotate_visual_proof,
@@ -41,6 +42,19 @@ from website_checker import (
 
 
 class EmailAttachmentTests(unittest.TestCase):
+    def test_google_sheet_screenshot_cell_uses_links_without_drive_chip_limit(self):
+        screenshots = [
+            {"name": f"site_issue{number}.png", "value": f"https://drive.example/{number}"}
+            for number in range(1, 13)
+        ]
+
+        cell = _sheet_screenshot_cell({"id": "1", "screenshots": screenshots})
+
+        self.assertNotIn("chipRuns", cell)
+        self.assertEqual(len(cell["textFormatRuns"]), 12)
+        self.assertTrue(all("endIndex" not in run for run in cell["textFormatRuns"]))
+        self.assertIn("https://drive.example/12", cell["userEnteredValue"]["stringValue"])
+
     def test_issue_summary_csv_includes_pages_with_types_bullets_and_snapshot_names(self):
         rows = [
             {

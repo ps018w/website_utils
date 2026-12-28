@@ -369,7 +369,6 @@ def _sheet_screenshot_cell(site: dict) -> dict:
         if isinstance(screenshot, dict) and value.startswith(("https://", "http://")):
             text_format_runs.append({
                 "startIndex": start_index,
-                "endIndex": len(text),
                 "format": {"link": {"uri": value}},
             })
 
