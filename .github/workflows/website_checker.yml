@@ -3,7 +3,6 @@ name: Website Checker
 on:
   schedule:
     - cron: '0 2 * * *'  # 7:30 AM IST (02:00 UTC)
-    - cron: '30 14 * * *' # 8:00 PM IST (14:30 UTC)
   workflow_dispatch:
     inputs:
       site:
